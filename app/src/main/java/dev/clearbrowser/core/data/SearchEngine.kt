@@ -68,7 +68,7 @@ enum class SearchEngine(
     ),
     BING(
         label = "Bing",
-        template = "https://api.bing.com/osjson.aspx?query=%s",
+        template = "https://www.bing.com/search?q=%s",
         suggestTemplate = "https://api.bing.com/osjson.aspx?query=%s",
     ),
     ECOSIA(

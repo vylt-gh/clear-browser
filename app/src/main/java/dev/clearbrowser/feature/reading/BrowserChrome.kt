@@ -54,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -216,6 +217,10 @@ fun ChromeSurface(
     // be tapped through a bar that is on its way somewhere.
     LaunchedEffect(progress, handleExisted) {
         if (progress <= 0.01f && !handleExisted) onBoundsChanged(null)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { onBoundsChanged(null) }
     }
 
     BoxWithConstraints(

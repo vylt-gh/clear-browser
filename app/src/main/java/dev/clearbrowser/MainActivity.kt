@@ -75,9 +75,8 @@ class MainActivity : ComponentActivity() {
         dev.clearbrowser.core.data.DownloadsStore(applicationContext)
     }
 
-    private val sitePermissions: dev.clearbrowser.core.data.SitePermissionStore by lazy {
-        dev.clearbrowser.core.data.SitePermissionStore.forContext(applicationContext)
-    }
+    private val sitePermissions: dev.clearbrowser.core.data.SitePermissionStore
+        get() = app.sitePermissions
 
     private val downloadReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -191,6 +190,9 @@ class MainActivity : ComponentActivity() {
         // it did not survive.
         savedInstanceState?.getBundle(SessionStore.BUNDLE_KEY)?.let { state ->
             pendingRestoredState = state
+        }
+        if (savedInstanceState == null) {
+            pendingInitialIntent = intent
         }
 
         // Must precede setContent. Makes the system bars transparent, which is
@@ -445,6 +447,97 @@ class MainActivity : ComponentActivity() {
                 val enabled = intent.getBooleanExtra("enabled", true)
                 settings.setChromeTheme(if (enabled) dev.clearbrowser.core.data.ChromeTheme.MATERIAL else dev.clearbrowser.core.data.ChromeTheme.CLEAR)
             }
+            command == "incognito" || action == "dev.clearbrowser.ACTION_INCOGNITO" -> {
+                viewModel.setIncognito(intent.getBooleanExtra("enabled", true))
+            }
+            command == "desktop_site" || action == "dev.clearbrowser.ACTION_DESKTOP_SITE" -> {
+                viewModel.setDesktopSite(intent.getBooleanExtra("enabled", true))
+            }
+            command == "pull_to_refresh" || action == "dev.clearbrowser.ACTION_PULL_TO_REFRESH" -> {
+                settings.setPullToRefresh(intent.getBooleanExtra("enabled", true))
+            }
+            command == "auto_hide" || action == "dev.clearbrowser.ACTION_AUTO_HIDE" -> {
+                settings.setAutoHideChrome(intent.getBooleanExtra("enabled", true))
+            }
+            command == "immersive" || action == "dev.clearbrowser.ACTION_IMMERSIVE" -> {
+                viewModel.setImmersive(intent.getBooleanExtra("enabled", true))
+            }
+            command == "dynamic_color" || action == "dev.clearbrowser.ACTION_DYNAMIC_COLOR" -> {
+                settings.setDynamicColor(intent.getBooleanExtra("enabled", true))
+            }
+            command == "canopy_downloads" || action == "dev.clearbrowser.ACTION_CANOPY_DOWNLOADS" -> {
+                settings.setCanopyDownloads(intent.getBooleanExtra("enabled", true))
+            }
+            command == "auto_accept_permissions" || action == "dev.clearbrowser.ACTION_AUTO_ACCEPT_PERMISSIONS" -> {
+                settings.setAutoAcceptAllPermissions(intent.getBooleanExtra("enabled", true))
+            }
+            command == "search_engine" || action == "dev.clearbrowser.ACTION_SET_SEARCH_ENGINE" -> {
+                val raw = intent.getStringExtra("engine")?.uppercase()
+                val engine = dev.clearbrowser.core.data.SearchEngine.entries
+                    .firstOrNull { it.name == raw || it.label.equals(raw, ignoreCase = true) }
+                if (engine != null) settings.setSearchEngine(engine)
+            }
+            command == "back" || action == "dev.clearbrowser.ACTION_BACK" -> {
+                viewModel.goBack()
+            }
+            command == "forward" || action == "dev.clearbrowser.ACTION_FORWARD" -> {
+                viewModel.goForward()
+            }
+            command == "reload" || action == "dev.clearbrowser.ACTION_RELOAD" -> {
+                viewModel.reloadOrStop()
+            }
+            command == "hard_reload" || action == "dev.clearbrowser.ACTION_HARD_RELOAD" -> {
+                viewModel.hardReload(clearCache = intent.getBooleanExtra("clear_cache", false))
+            }
+            command == "start_page" || action == "dev.clearbrowser.ACTION_START_PAGE" -> {
+                viewModel.goToStartPage()
+            }
+            command == "select_tab" || action == "dev.clearbrowser.ACTION_SELECT_TAB" -> {
+                val tabs = viewModel.state.value.tabs
+                val id = intent.getLongExtra("id", -1L).takeIf { it >= 0L }
+                    ?: intent.getIntExtra("index", -1).let { idx -> tabs.getOrNull(idx)?.id }
+                if (id != null) viewModel.selectTab(id)
+            }
+            command == "close_tab" || action == "dev.clearbrowser.ACTION_CLOSE_TAB" -> {
+                val state = viewModel.state.value
+                val id = intent.getLongExtra("id", -1L).takeIf { it >= 0L }
+                    ?: intent.getIntExtra("index", -1).let { idx -> state.tabs.getOrNull(idx)?.id }
+                    ?: state.activeTabId
+                if (id != null) viewModel.closeTab(id)
+            }
+            command == "toggle_bookmark" || action == "dev.clearbrowser.ACTION_TOGGLE_BOOKMARK" -> {
+                viewModel.toggleBookmark()
+            }
+            command == "js_dialog" || action == "dev.clearbrowser.ACTION_JS_DIALOG" -> {
+                val dialog = viewModel.state.value.jsDialog
+                if (dialog != null) {
+                    val accept = intent.getBooleanExtra("accept", true)
+                    if (accept) {
+                        val input = if (dialog.hasInput) {
+                            intent.getStringExtra("input") ?: dialog.defaultValue
+                        } else null
+                        dialog.onAccept(input)
+                    } else {
+                        dialog.onDismiss()
+                    }
+                    viewModel.dismissJsDialog()
+                }
+            }
+            command == "complete_onboarding" || action == "dev.clearbrowser.ACTION_COMPLETE_ONBOARDING" -> {
+                viewModel.completeOnboarding()
+            }
+            command == "dismiss" || command == "close_sheets" || action == "dev.clearbrowser.ACTION_DISMISS" -> {
+                viewModel.closeExtensionPopup()
+                viewModel.closeContextMenu()
+                viewModel.closeSettings()
+                viewModel.closeExtensions()
+                viewModel.closeLibrary()
+                viewModel.closeTabs()
+                viewModel.closeMenuPopup()
+                viewModel.closeReloadPopup()
+                viewModel.closeFindInPage()
+                viewModel.collapseOmnibox()
+            }
         }
     }
 
@@ -455,6 +548,7 @@ class MainActivity : ComponentActivity() {
      * ViewModel exists, because the ViewModel is what owns the engine.
      */
     private var pendingRestoredState: android.os.Bundle? = null
+    private var pendingInitialIntent: Intent? = null
 
     /**
      * Eagerly constructed, and deliberately not `by lazy`.
@@ -551,12 +645,17 @@ class MainActivity : ComponentActivity() {
 
         // Recorded before the engine attaches, so the very first load is the
         // requested page rather than a detour through the start page.
-        val startUrl = intent?.dataString
         LaunchedEffect(Unit) {
-            if (!startUrl.isNullOrBlank()) {
-                viewModel.setStartUrl(startUrl)
+            val initial = pendingInitialIntent
+            pendingInitialIntent = null
+            if (initial != null) {
+                val startUrl = initial.dataString
+                if (!startUrl.isNullOrBlank()) {
+                    viewModel.setStartUrl(startUrl)
+                } else {
+                    handleIntent(initial)
+                }
             }
-            handleIntent(intent)
         }
 
         LaunchedEffect(state.isFullscreen, state.settings.immersiveMode) {

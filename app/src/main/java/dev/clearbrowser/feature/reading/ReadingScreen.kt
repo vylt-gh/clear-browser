@@ -196,6 +196,7 @@ fun ReadingScreen(
 
     val triggerThresholdPx = remember(density) { with(density) { 72.dp.toPx() } }
     val restingLoadingHeightPx = remember(density) { with(density) { 48.dp.toPx() } }
+    val currentLoadState by rememberUpdatedState(state.loadState)
 
     val handlePullProgress: (Float, Float) -> Unit = { offsetPx, thresholdPx ->
         if (!isRefreshing) {
@@ -232,7 +233,7 @@ fun ReadingScreen(
 
                 // Wait for the reload to start and complete, ensuring a minimum display
                 // duration of 400ms and a 3.5s safety timeout so it never hangs.
-                while (state.loadState == LoadState.LOADING || (SystemClock.uptimeMillis() - start < 400L)) {
+                while (currentLoadState == LoadState.LOADING || (SystemClock.uptimeMillis() - start < 400L)) {
                     delay(50L)
                     if (SystemClock.uptimeMillis() - start > 3500L) break
                 }

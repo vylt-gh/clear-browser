@@ -10,7 +10,6 @@ import android.os.Build
 import android.util.Log
 import android.os.Environment
 import android.provider.Settings
-import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -300,14 +299,6 @@ class MainActivityHost(private val activity: ComponentActivity) : BrowserHost {
 
             request.userAgent?.takeIf { it.isNotBlank() }
                 ?.let { spec.addRequestHeader("User-Agent", it) }
-
-            // The cookie header is what makes authenticated downloads work.
-            // Without it the server sees an anonymous request and returns 401,
-            // which is the other classic "the download button is broken" report.
-            runCatching { CookieManager.getInstance().getCookie(request.url) }
-                .getOrNull()
-                ?.takeIf { it.isNotBlank() }
-                ?.let { spec.addRequestHeader("Cookie", it) }
 
             val downloadId = manager.enqueue(spec)
             Log.i("ClearBrowser", "download saved as $filename (id=$downloadId)")

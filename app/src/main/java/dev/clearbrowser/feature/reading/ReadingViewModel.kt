@@ -256,10 +256,12 @@ class ReadingViewModel(
         val wasIncognito = engineProfile.isIncognito
         runCatching { persistSession() }
         destroyAllEngines()
+        engineAttached = false
         container = null
         hostActivity = null
         host = null
         if (finishing) {
+            strip.clear()
             engineProfile = BrowserProfile.DEFAULT
             _state.value = _state.value.copy(incognito = false)
         } else if (wasIncognito) {
@@ -343,6 +345,69 @@ class ReadingViewModel(
             settingsStore.state.collect { settings ->
                 _state.value = _state.value.copy(settings = settings)
                 applyTextZoom(settings.textZoom)
+            }
+        }
+        ClearGeckoRuntime.extensionPromptDelegate = object : ClearGeckoRuntime.ExtensionPromptDelegate {
+            override fun onInstallPrompt(
+                extension: org.mozilla.geckoview.WebExtension,
+                permissions: Array<out String>,
+                origins: Array<out String>,
+            ): org.mozilla.geckoview.GeckoResult<org.mozilla.geckoview.WebExtension.PermissionPromptResponse> {
+                val result = org.mozilla.geckoview.GeckoResult<org.mozilla.geckoview.WebExtension.PermissionPromptResponse>()
+                val name = extension.metaData.name?.ifBlank { null } ?: extension.id
+                val permSummary = if (permissions.isNotEmpty()) {
+                    "\n\nPermissions:\n• " + permissions.joinToString("\n• ")
+                } else {
+                    ""
+                }
+                val dialog = dev.clearbrowser.core.engine.JsDialog(
+                    title = "Install extension?",
+                    message = "Add \"$name\" to Clear Browser?$permSummary",
+                    confirmText = "Install",
+                    dismissText = "Cancel",
+                    withCancel = true,
+                    onAccept = {
+                        result.complete(
+                            org.mozilla.geckoview.WebExtension.PermissionPromptResponse(true, false, false),
+                        )
+                    },
+                    onDismiss = {
+                        result.complete(
+                            org.mozilla.geckoview.WebExtension.PermissionPromptResponse(false, false, false),
+                        )
+                    },
+                )
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    _state.value = _state.value.copy(jsDialog = dialog)
+                }
+                return result
+            }
+
+            override fun onOptionalPrompt(
+                extension: org.mozilla.geckoview.WebExtension,
+                permissions: Array<out String>,
+                origins: Array<out String>,
+            ): org.mozilla.geckoview.GeckoResult<org.mozilla.geckoview.AllowOrDeny> {
+                val result = org.mozilla.geckoview.GeckoResult<org.mozilla.geckoview.AllowOrDeny>()
+                val name = extension.metaData.name?.ifBlank { null } ?: extension.id
+                val permSummary = if (permissions.isNotEmpty()) {
+                    "\n\nRequested permissions:\n• " + permissions.joinToString("\n• ")
+                } else {
+                    ""
+                }
+                val dialog = dev.clearbrowser.core.engine.JsDialog(
+                    title = "Extension permission",
+                    message = "\"$name\" is requesting additional permissions.$permSummary",
+                    confirmText = "Allow",
+                    dismissText = "Deny",
+                    withCancel = true,
+                    onAccept = { result.complete(org.mozilla.geckoview.AllowOrDeny.ALLOW) },
+                    onDismiss = { result.complete(org.mozilla.geckoview.AllowOrDeny.DENY) },
+                )
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    _state.value = _state.value.copy(jsDialog = dialog)
+                }
+                return result
             }
         }
     }
@@ -444,7 +509,13 @@ class ReadingViewModel(
         savedSessionBundle = null
         val restored = bundle?.let { SessionStore.readBundle(it) }
         if (restored != null) {
+            strip.clear()
             adopt(restored.tabs, restored.activeIndex, restored.engineStates)
+            return
+        }
+        if (strip.tabs.isNotEmpty()) {
+            ensureActiveEngine()
+            pushActiveTab()
             return
         }
         val session = sessionStore.load()
@@ -611,10 +682,13 @@ class ReadingViewModel(
         val browserHost = host ?: return null
 
         val engine = GeckoViewEngine(
-            activity,
-            TabListener(tab.id, engineProfile.isIncognito),
-            browserHost,
-            engineProfile,
+            context = activity,
+            listener = TabListener(tab.id, engineProfile.isIncognito),
+            host = browserHost,
+            profile = engineProfile,
+            settingsStore = settingsStore,
+            sitePermissionStore = sitePermissionStore
+                ?: dev.clearbrowser.core.data.SitePermissionStore.forContext(activity),
         )
         engines[tab.id] = engine
         engine.desktopUserAgentEnabled = desktopSiteEnabled
@@ -1039,6 +1113,8 @@ class ReadingViewModel(
 
         val localMatches = matchingBookmarks + matchingHistory
         _state.value = _state.value.copy(searchSuggestions = localMatches)
+
+        if (isIncognito) return
 
         val engine = _state.value.settings.searchEngine
         suggestionsJob = viewModelScope.launch {
@@ -1495,10 +1571,11 @@ class ReadingViewModel(
         }
 
         override fun onRenderProcessGone() {
+            // Drop the dead GeckoSession so it can be recreated cleanly.
+            engines.remove(tabId)?.let { runCatching { it.destroy() } }
             if (!isActive) return
-            // The renderer is gone but our process survived. A crashed tab
-            // should cost the user that tab's page, not the whole browser.
-            engines[tabId]?.setPageBackgroundColor(neutralFallback())
+            ensureActiveEngine()
+            pushActiveTab()
         }
 
         /**
@@ -1545,6 +1622,7 @@ class ReadingViewModel(
 
         override fun onFullScreenChanged(fullScreen: Boolean) {
             if (!isActive) return
+            if (fullScreen) reserveChromeBounds(null)
             _state.value = _state.value.copy(isFullscreen = fullScreen)
         }
 
@@ -1970,6 +2048,7 @@ class ReadingViewModel(
             android.content.res.Configuration.UI_MODE_NIGHT_YES
 
     override fun onCleared() {
+        ClearGeckoRuntime.extensionPromptDelegate = null
         destroyAllEngines()
         super.onCleared()
     }

@@ -108,5 +108,9 @@ class AddressTest {
                 !resolved.contains("%s"),
             )
         }
+        assertTrue(
+            "Bing should point to web search, not osjson API",
+            SearchEngine.BING.searchUrl("kotlin").startsWith("https://www.bing.com/search?q="),
+        )
     }
 }

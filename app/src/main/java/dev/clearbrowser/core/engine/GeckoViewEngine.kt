@@ -31,6 +31,8 @@ class GeckoViewEngine(
     private val host: BrowserHost,
     val profile: BrowserProfile = BrowserProfile.DEFAULT,
     private val runtime: GeckoRuntime = ClearGeckoRuntime.get(context),
+    private val settingsStore: dev.clearbrowser.core.data.SettingsStore = dev.clearbrowser.core.data.SettingsStore(context),
+    private val sitePermissionStore: dev.clearbrowser.core.data.SitePermissionStore = dev.clearbrowser.core.data.SitePermissionStore.forContext(context),
 ) : Engine {
 
     private val geckoView = GeckoView(context).apply {
@@ -428,17 +430,16 @@ class GeckoViewEngine(
                     else -> context.getString(R.string.permission_features)
                 }
 
-                val permStore = dev.clearbrowser.core.data.SitePermissionStore.forContext(context)
-                val settings = dev.clearbrowser.core.data.SettingsStore(context).state.value
+                val settings = settingsStore.state.value
 
                 val autoAccept = settings.autoAcceptAllPermissions ||
                     settings.autoAcceptPermissions.contains(permCategoryKey) ||
                     settings.autoAcceptPermissions.contains("features")
-                val alreadyGranted = permStore.hasPermission(hostName, permTypeStr)
+                val alreadyGranted = !profile.isIncognito && sitePermissionStore.hasPermission(hostName, permTypeStr)
 
                 if (autoAccept || alreadyGranted) {
-                    if (autoAccept && !alreadyGranted) {
-                        permStore.recordPermission(hostName, permTypeStr)
+                    if (!profile.isIncognito && autoAccept && !alreadyGranted) {
+                        sitePermissionStore.recordPermission(hostName, permTypeStr)
                     }
                     return GeckoResult.fromValue(GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW)
                 }
@@ -454,7 +455,9 @@ class GeckoViewEngine(
                             hasInput = false,
                             withCancel = true,
                             onAccept = {
-                                permStore.recordPermission(hostName, permTypeStr)
+                                if (!profile.isIncognito) {
+                                    sitePermissionStore.recordPermission(hostName, permTypeStr)
+                                }
                                 result.complete(GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW)
                             },
                             onDismiss = {
@@ -483,15 +486,14 @@ class GeckoViewEngine(
                     else -> "Camera / Microphone"
                 }
 
-                val permStore = dev.clearbrowser.core.data.SitePermissionStore.forContext(context)
-                val settings = dev.clearbrowser.core.data.SettingsStore(context).state.value
+                val settings = settingsStore.state.value
 
                 val autoAccept = settings.autoAcceptAllPermissions || settings.autoAcceptPermissions.contains("media")
-                val alreadyGranted = permStore.hasPermission(hostName, deviceStr)
+                val alreadyGranted = !profile.isIncognito && sitePermissionStore.hasPermission(hostName, deviceStr)
 
                 if (autoAccept || alreadyGranted) {
-                    if (autoAccept && !alreadyGranted) {
-                        permStore.recordPermission(hostName, deviceStr)
+                    if (!profile.isIncognito && autoAccept && !alreadyGranted) {
+                        sitePermissionStore.recordPermission(hostName, deviceStr)
                     }
                     mainHandler.post {
                         callback.grant(video?.firstOrNull(), audio?.firstOrNull())
@@ -509,7 +511,9 @@ class GeckoViewEngine(
                             hasInput = false,
                             withCancel = true,
                             onAccept = {
-                                permStore.recordPermission(hostName, deviceStr)
+                                if (!profile.isIncognito) {
+                                    sitePermissionStore.recordPermission(hostName, deviceStr)
+                                }
                                 callback.grant(video?.firstOrNull(), audio?.firstOrNull())
                             },
                             onDismiss = {

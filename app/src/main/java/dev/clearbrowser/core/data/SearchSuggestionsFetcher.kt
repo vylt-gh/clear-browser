@@ -15,9 +15,10 @@ object DefaultSearchSuggestionsFetcher : SearchSuggestionsFetcher {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext emptyList()
         val urlString = engine.suggestUrl(trimmed) ?: return@withContext emptyList()
+        var connection: HttpURLConnection? = null
         try {
             val url = URL(urlString)
-            val connection = (url.openConnection() as HttpURLConnection).apply {
+            connection = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 2000
                 readTimeout = 2000
                 setRequestProperty(
@@ -34,6 +35,8 @@ object DefaultSearchSuggestionsFetcher : SearchSuggestionsFetcher {
             }
         } catch (_: Exception) {
             emptyList()
+        } finally {
+            connection?.disconnect()
         }
     }
 
