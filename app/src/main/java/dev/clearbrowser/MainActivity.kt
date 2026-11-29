@@ -71,6 +71,9 @@ class MainActivity : ComponentActivity() {
     private val faviconStore: dev.clearbrowser.core.data.FaviconStore
         get() = app.faviconStore
 
+    private val quickDialStore: dev.clearbrowser.core.data.QuickDialStore
+        get() = app.quickDial
+
     internal val downloads: dev.clearbrowser.core.data.DownloadsStore by lazy {
         dev.clearbrowser.core.data.DownloadsStore(applicationContext)
     }
@@ -294,14 +297,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+            BuildConfig.DEBUG && (command != null || (action != null && action.startsWith("dev.clearbrowser.ACTION_"))) -> {
+                handleDebugAutomationCommand(command, action, intent, viewModel)
+            }
             intent.dataString != null -> {
                 viewModel.navigate(intent.dataString!!)
             }
             intent.hasExtra("url") -> {
                 intent.getStringExtra("url")?.let { viewModel.navigate(it) }
-            }
-            BuildConfig.DEBUG -> {
-                handleDebugAutomationCommand(command, action, intent, viewModel)
             }
         }
     }
@@ -372,6 +375,9 @@ class MainActivity : ComponentActivity() {
             }
             command == "new_tab" || action == "dev.clearbrowser.ACTION_NEW_TAB" -> {
                 viewModel.newTab(intent.getStringExtra("url").orEmpty())
+            }
+            command == "new_private_tab" || action == "dev.clearbrowser.ACTION_NEW_PRIVATE_TAB" -> {
+                viewModel.newPrivateTab(intent.getStringExtra("url").orEmpty())
             }
             command == "app_theme" || action == "dev.clearbrowser.ACTION_SET_APP_THEME" -> {
                 val themeStr = intent.getStringExtra("theme")?.uppercase()
@@ -571,7 +577,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Browser() {
         val viewModel: ReadingViewModel = viewModel(
-            factory = ReadingViewModel.Factory(settings, sessionStore, history, bookmarks, downloads, sitePermissions, faviconStore),
+            factory = ReadingViewModel.Factory(settings, sessionStore, history, bookmarks, downloads, sitePermissions, faviconStore, quickDialStore),
         )
         // Assigned for onNewIntent and the lifecycle callbacks, which all
         // arrive outside composition.
@@ -587,6 +593,7 @@ class MainActivity : ComponentActivity() {
         val downloadEntries by viewModel.downloads.collectAsStateWithLifecycle()
         val installedExtensions by viewModel.installedExtensions.collectAsStateWithLifecycle()
         val sitePermissionsList by viewModel.sitePermissions.collectAsStateWithLifecycle()
+        val quickDialEntries by viewModel.quickDial.collectAsStateWithLifecycle()
 
         val exportBookmarksLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
             contract = androidx.activity.result.contract.ActivityResultContracts.CreateDocument("text/html"),
@@ -736,6 +743,10 @@ class MainActivity : ComponentActivity() {
             downloads = downloadEntries,
             installedExtensions = installedExtensions,
             sitePermissions = sitePermissionsList,
+            quickDial = quickDialEntries,
+            onAddQuickDial = viewModel::addQuickDial,
+            onUpdateQuickDial = viewModel::updateQuickDial,
+            onRemoveQuickDial = viewModel::removeQuickDial,
             attachEngine = { parent -> viewModel.attach(parent, this, host) },
             onSystemDarkChange = viewModel::setSystemDark,
             onBack = viewModel::goBack,
@@ -813,6 +824,10 @@ class MainActivity : ComponentActivity() {
             onCloseTab = viewModel::closeTab,
             onNewTab = {
                 viewModel.newTab()
+                viewModel.closeTabs()
+            },
+            onNewPrivateTab = {
+                viewModel.newPrivateTab()
                 viewModel.closeTabs()
             },
             onCloseTabs = viewModel::closeTabs,

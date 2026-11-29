@@ -75,7 +75,10 @@ fun ReloadPopup(
     Popup(
         popupPositionProvider = ReloadPopupPositionProvider(LocalDensity.current),
         onDismissRequest = onDismiss,
-        properties = PopupProperties(focusable = true),
+        properties = PopupProperties(
+            focusable = true,
+            clippingEnabled = false,
+        ),
     ) {
         ReloadPopupMenu(
             onHardReload = onHardReload,

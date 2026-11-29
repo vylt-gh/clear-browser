@@ -5,8 +5,9 @@ import android.widget.FrameLayout
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -72,6 +73,7 @@ fun ExtensionPopupSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        sheetGesturesEnabled = false,
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
         modifier = modifier,
     ) {
@@ -114,15 +116,13 @@ fun ExtensionPopupSheet(
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(480.dp)
+                    .fillMaxHeight(0.78f)
                     .padding(horizontal = 12.dp)
                     .clip(RoundedCornerShape(16.dp)),
                 color = MaterialTheme.colorScheme.surface,
             ) {
                 AndroidView(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(480.dp),
+                    modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
                         GeckoView(ctx).apply {
                             layoutParams = FrameLayout.LayoutParams(

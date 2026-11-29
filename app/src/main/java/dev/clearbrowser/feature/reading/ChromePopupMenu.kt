@@ -303,7 +303,7 @@ internal fun PopupSurface(
     }
 
     val elevation = when (chromeTheme) {
-        ChromeTheme.CLEAR -> 16.dp
+        ChromeTheme.CLEAR -> 10.dp
         ChromeTheme.ACRYLIC -> 8.dp
         ChromeTheme.MATERIAL -> 6.dp
     }

@@ -86,6 +86,10 @@ fun ReadingScreen(
     downloads: List<dev.clearbrowser.core.data.DownloadItem> = emptyList(),
     installedExtensions: List<dev.clearbrowser.core.engine.ExtensionInfo> = emptyList(),
     sitePermissions: List<dev.clearbrowser.core.data.SitePermission> = emptyList(),
+    quickDial: List<dev.clearbrowser.core.data.QuickDialItem> = emptyList(),
+    onAddQuickDial: (String, String) -> Unit = { _, _ -> },
+    onUpdateQuickDial: (String, String, String) -> Unit = { _, _, _ -> },
+    onRemoveQuickDial: (String) -> Unit = {},
     attachEngine: (ViewGroup) -> Unit,
     onSystemDarkChange: (Boolean) -> Unit,
     onBack: () -> Unit,
@@ -98,6 +102,7 @@ fun ReadingScreen(
     onSelectTab: (Long) -> Unit,
     onCloseTab: (Long) -> Unit,
     onNewTab: () -> Unit,
+    onNewPrivateTab: () -> Unit = {},
     onCloseTabs: () -> Unit,
     onToggleChrome: () -> Unit,
     onExpandOmnibox: () -> Unit,
@@ -347,7 +352,27 @@ fun ReadingScreen(
                     enter = fadeIn(chromeFadeSpec()),
                     exit = fadeOut(chromeFadeSpec()),
                 ) {
-                    StartPage()
+                    val lastTab = remember(state.lastTabId, state.tabs) {
+                        state.lastTabId?.let { id ->
+                            state.tabs.firstOrNull { it.id == id && !isStartPageUrl(it.url) }
+                        }
+                    }
+                    StartPage(
+                        incognito = state.incognito,
+                        quickDial = quickDial,
+                        recentHistory = if (state.incognito) emptyList() else history,
+                        favicons = state.favicons,
+                        lastTab = lastTab,
+                        onNavigate = onNavigate,
+                        onReturnToLastTab = { lastTab?.let { onSelectTab(it.id) } },
+                        onAddQuickDial = onAddQuickDial,
+                        onUpdateQuickDial = onUpdateQuickDial,
+                        onRemoveQuickDial = onRemoveQuickDial,
+                        onOpenBookmarks = onOpenBookmarks,
+                        onOpenHistory = onOpenHistory,
+                        onOpenDownloads = onOpenDownloads,
+                        onNewPrivateTab = onNewPrivateTab,
+                    )
                 }
             }
 
@@ -438,6 +463,7 @@ fun ReadingScreen(
                     onSelect = onSelectTab,
                     onClose = onCloseTab,
                     onNewTab = onNewTab,
+                    onNewPrivateTab = onNewPrivateTab,
                     onDismiss = onCloseTabs,
                     favicons = state.favicons,
                 )

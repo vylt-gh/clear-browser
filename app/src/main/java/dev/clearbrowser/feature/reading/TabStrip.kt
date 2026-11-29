@@ -22,6 +22,8 @@ data class Tab(
     val url: String = "",
     /** Scroll position, kept so a restored tab comes back where it was left. */
     val scrollY: Int = 0,
+    /** True for a temporary per-tab private session that is never persisted to disk. */
+    val isPrivate: Boolean = false,
 )
 
 /**

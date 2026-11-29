@@ -45,8 +45,10 @@ data class ReadingUiState(
     val settings: BrowserSettings = BrowserSettings(),
     /** A JS alert/confirm/prompt awaiting an answer. Never left dangling. */
     val jsDialog: dev.clearbrowser.core.engine.JsDialog? = null,
-    /** True while the window is a private one. */
+    /** True while the active tab (or whole window) is private. */
     val incognito: Boolean = false,
+    /** True while the window-wide private mode switch is enabled. */
+    val windowIncognito: Boolean = false,
     /**
      * Whether the page is at (or within a few pixels of) the top.
      *
@@ -62,6 +64,8 @@ data class ReadingUiState(
     val tabs: List<Tab> = emptyList(),
     /** Which tab the chrome and the page are showing. */
     val activeTabId: Long? = null,
+    /** The most recently active non-start-page tab, for "Return to last tab" on StartPage. */
+    val lastTabId: Long? = null,
     /** True while the tab switcher is up. */
     val tabsVisible: Boolean = false,
     /** Whether pages are asked for their desktop layout. */
@@ -191,6 +195,7 @@ class ReadingViewModel(
     private val sitePermissionStore: dev.clearbrowser.core.data.SitePermissionStore? = null,
     private val suggestionsFetcher: dev.clearbrowser.core.data.SearchSuggestionsFetcher = dev.clearbrowser.core.data.DefaultSearchSuggestionsFetcher,
     private val faviconStore: FaviconStore? = null,
+    private val quickDialStore: dev.clearbrowser.core.data.QuickDialStore? = null,
 ) : ViewModel() {
 
     private var suggestionsJob: kotlinx.coroutines.Job? = null
@@ -255,6 +260,11 @@ class ReadingViewModel(
     fun onHostDestroyed(finishing: Boolean) {
         val wasIncognito = engineProfile.isIncognito
         runCatching { persistSession() }
+        if (finishing && !wasIncognito) {
+            strip.tabs.firstOrNull { it.isPrivate }?.let { privateTab ->
+                engines[privateTab.id]?.let { runCatching { it.clearProfileData() } }
+            }
+        }
         destroyAllEngines()
         engineAttached = false
         container = null
@@ -263,7 +273,7 @@ class ReadingViewModel(
         if (finishing) {
             strip.clear()
             engineProfile = BrowserProfile.DEFAULT
-            _state.value = _state.value.copy(incognito = false)
+            _state.value = _state.value.copy(incognito = false, windowIncognito = false)
         } else if (wasIncognito) {
             // Keep the profile. There is no separate colour state to drop any
             // more, so the state needs no touch at all on this path.
@@ -339,6 +349,12 @@ class ReadingViewModel(
 
     val installedExtensions: StateFlow<List<dev.clearbrowser.core.engine.ExtensionInfo>>
         get() = ClearGeckoRuntime.installedExtensions
+
+    val quickDial: StateFlow<List<dev.clearbrowser.core.data.QuickDialItem>>
+        get() = quickDialStore?.items ?: fallbackQuickDial
+
+    private val fallbackQuickDial =
+        MutableStateFlow<List<dev.clearbrowser.core.data.QuickDialItem>>(emptyList())
 
     init {
         viewModelScope.launch {
@@ -543,6 +559,7 @@ class ReadingViewModel(
                     else -> saved.url
                 },
                 scrollY = saved.scrollY,
+                isPrivate = saved.isPrivate,
             )
             strip.add(tab)
             states.getOrNull(index)?.let { restoredStates[tab.id] = it }
@@ -571,12 +588,15 @@ class ReadingViewModel(
 
     // ------------------------------------------------------------------- tabs
 
-    /** Open a new tab, optionally at [url]. Selects it. */
-    fun newTab(url: String = "") {
-        val tab = Tab(id = nextTabId++, url = url)
+    /** Open a new tab, optionally at [url] or in a temporary private session. Selects it. */
+    fun newTab(url: String = "", isPrivate: Boolean = false) {
+        val tab = Tab(id = nextTabId++, url = url, isPrivate = isPrivate)
         strip.add(tab)
         activate(tab.id)
     }
+
+    /** Open a temporary private tab isolated from normal tabs and disk persistence. */
+    fun newPrivateTab(url: String = "") = newTab(url = url, isPrivate = true)
 
     fun selectTab(id: Long) {
         if (id == strip.activeId) return
@@ -592,12 +612,17 @@ class ReadingViewModel(
      */
     fun closeTab(id: Long) {
         val wasActive = strip.activeId == id
-        engines.remove(id)?.let { runCatching { it.destroy() } }
+        val closingTab = strip.tabs.firstOrNull { it.id == id }
+        val closingEngine = engines.remove(id)
         pendingScroll.remove(id)
         lastHeight.remove(id)
         restoredStates.remove(id)
 
         strip.close(id)
+        if (closingTab?.isPrivate == true && !engineProfile.isIncognito && strip.tabs.none { it.isPrivate }) {
+            closingEngine?.let { runCatching { it.clearProfileData() } }
+        }
+        closingEngine?.let { runCatching { it.destroy() } }
         if (strip.tabs.isEmpty()) {
             newTab()
             return
@@ -654,6 +679,10 @@ class ReadingViewModel(
                 engine.setActive(false)
                 engine.detach()
             }
+            val prevTab = strip.tabs.firstOrNull { it.id == previous }
+            if (prevTab != null && !isStartPageUrl(prevTab.url)) {
+                _state.value = _state.value.copy(lastTabId = previous)
+            }
         }
         strip.select(id)
         ensureActiveEngine()
@@ -681,11 +710,16 @@ class ReadingViewModel(
         val activity = hostActivity ?: return null
         val browserHost = host ?: return null
 
+        val tabProfile = if (tab.isPrivate || engineProfile.isIncognito) {
+            BrowserProfile.INCOGNITO
+        } else {
+            BrowserProfile.DEFAULT
+        }
         val engine = GeckoViewEngine(
             context = activity,
-            listener = TabListener(tab.id, engineProfile.isIncognito),
+            listener = TabListener(tab.id, tabProfile.isIncognito),
             host = browserHost,
-            profile = engineProfile,
+            profile = tabProfile,
             settingsStore = settingsStore,
             sitePermissionStore = sitePermissionStore
                 ?: dev.clearbrowser.core.data.SitePermissionStore.forContext(activity),
@@ -750,7 +784,10 @@ class ReadingViewModel(
         // Publish the new profile before rebuilding the tabs: the new tab's
         // first state push asks whether the page is bookmarked, and it has to
         // see the window it is actually in.
-        _state.value = _state.value.copy(incognito = target.isIncognito)
+        _state.value = _state.value.copy(
+            incognito = target.isIncognito,
+            windowIncognito = target.isIncognito,
+        )
 
         val leavingIncognito = target == BrowserProfile.DEFAULT
         if (leavingIncognito) engines.values.forEach { runCatching { it.clearProfileData() } }
@@ -796,7 +833,8 @@ class ReadingViewModel(
         // saving at all is [SessionState.hasPage]'s decision: a session of
         // nothing but blank tabs is not written, which is the cold-start case.
         var active = 0
-        val saved = strip.tabs.mapIndexed { index, tab ->
+        val nonPrivateTabs = strip.tabs.filterNot { it.isPrivate }
+        val saved = nonPrivateTabs.mapIndexed { index, tab ->
             if (tab.id == strip.activeId) active = index
             SavedTab(url = tab.url, title = tab.title, scrollY = tab.scrollY)
         }
@@ -824,7 +862,7 @@ class ReadingViewModel(
         val out = Bundle()
         SessionStore.writeBundle(
             out = out,
-            tabs = tabs.map { SavedTab(url = it.url, title = it.title, scrollY = it.scrollY) },
+            tabs = tabs.map { SavedTab(url = it.url, title = it.title, scrollY = it.scrollY, isPrivate = it.isPrivate) },
             activeIndex = tabs.indexOfFirst { it.id == strip.activeId }.coerceAtLeast(0),
             engineStates = states,
         )
@@ -1819,17 +1857,26 @@ class ReadingViewModel(
         val tab = strip.active ?: return
         val engine = engines[tab.id]
         val isBlank = isStartPageUrl(tab.url)
+        val isTabPrivate = engineProfile.isIncognito || tab.isPrivate
+        val resolvedLastTabId = _state.value.lastTabId
+            ?.takeIf { candidateId ->
+                candidateId != tab.id && strip.tabs.any { it.id == candidateId && !isStartPageUrl(it.url) }
+            }
+            ?: strip.tabs.lastOrNull { it.id != tab.id && !isStartPageUrl(it.url) }?.id
         _state.value = _state.value.copy(
             url = tab.url,
             title = tab.title,
             loadState = LoadState.IDLE,
             secure = true,
+            incognito = isTabPrivate,
+            windowIncognito = engineProfile.isIncognito,
             canGoBack = engine?.canGoBack() ?: false,
             canGoForward = engine?.canGoForward() ?: false,
             scrollAtTop = tab.scrollY <= AT_TOP_SLOP_PX,
             jsDialog = null,
             tabs = strip.summaries(),
             activeTabId = tab.id,
+            lastTabId = resolvedLastTabId,
             topBarColor = if (isBlank) null else _state.value.topBarColor,
             isFullscreen = false,
             findInPageVisible = false,
@@ -1855,16 +1902,48 @@ class ReadingViewModel(
             favicons = retainedFavicons,
         )
         loadFaviconsForTabs(summaries)
+        loadFaviconsForUrls(quickDial.value.map { it.url }, isPrivate = engineProfile.isIncognito)
+    }
+
+    fun addQuickDial(url: String, title: String) {
+        val added = quickDialStore?.add(url, title) ?: return
+        loadFaviconsForUrls(listOf(added.url), isPrivate = _state.value.incognito)
+    }
+
+    fun updateQuickDial(oldUrl: String, newUrl: String, newTitle: String) {
+        val updated = quickDialStore?.update(oldUrl, newUrl, newTitle) ?: return
+        loadFaviconsForUrls(listOf(updated.url), isPrivate = _state.value.incognito)
+    }
+
+    fun removeQuickDial(url: String) {
+        quickDialStore?.remove(url)
+    }
+
+    private fun loadFaviconsForUrls(urls: List<String>, isPrivate: Boolean) {
+        val store = faviconStore ?: return
+        if (urls.isEmpty()) return
+        viewModelScope.launch {
+            for (url in urls) {
+                val host = extractFaviconHost(url) ?: continue
+                if (_state.value.favicons.containsKey(host)) continue
+                val bmp = store.loadFavicon(url, isPrivate = isPrivate)
+                if (bmp != null) {
+                    _state.value = _state.value.copy(
+                        favicons = _state.value.favicons + (host to bmp),
+                    )
+                }
+            }
+        }
     }
 
     private fun loadFaviconsForTabs(tabs: List<Tab>) {
         val store = faviconStore ?: return
         viewModelScope.launch {
-            val isPrivate = _state.value.incognito
+            val windowPrivate = engineProfile.isIncognito
             for (tab in tabs) {
                 val host = extractFaviconHost(tab.url) ?: continue
                 if (_state.value.favicons.containsKey(host)) continue
-                val bmp = store.loadFavicon(tab.url, isPrivate = isPrivate)
+                val bmp = store.loadFavicon(tab.url, isPrivate = windowPrivate || tab.isPrivate)
                 if (bmp != null) {
                     _state.value = _state.value.copy(
                         favicons = _state.value.favicons + (host to bmp),
@@ -2070,6 +2149,7 @@ class ReadingViewModel(
         private val downloadsStore: dev.clearbrowser.core.data.DownloadsStore? = null,
         private val sitePermissionStore: dev.clearbrowser.core.data.SitePermissionStore? = null,
         private val faviconStore: FaviconStore? = null,
+        private val quickDialStore: dev.clearbrowser.core.data.QuickDialStore? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
@@ -2083,6 +2163,7 @@ class ReadingViewModel(
                 downloadsStore,
                 sitePermissionStore = sitePermissionStore,
                 faviconStore = faviconStore,
+                quickDialStore = quickDialStore,
             ) as T
     }
 

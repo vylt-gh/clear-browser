@@ -18,6 +18,7 @@ data class SavedTab(
     val url: String,
     val title: String = "",
     val scrollY: Int = 0,
+    val isPrivate: Boolean = false,
 )
 
 /**
@@ -167,6 +168,7 @@ class SessionStore(context: Context) {
         private const val KEY_URL = "url"
         private const val KEY_TITLE = "title"
         private const val KEY_SCROLL = "scroll"
+        private const val KEY_PRIVATE = "private"
         private const val KEY_SAVED_AT = "savedAt"
 
         private const val BUNDLE_COUNT = "count"
@@ -193,6 +195,7 @@ class SessionStore(context: Context) {
                 out.putString("$KEY_URL.$index", tab.url)
                 out.putString("$KEY_TITLE.$index", tab.title)
                 out.putInt("$KEY_SCROLL.$index", tab.scrollY)
+                out.putBoolean("$KEY_PRIVATE.$index", tab.isPrivate)
                 engineStates.getOrNull(index)?.let { out.putBundle("$BUNDLE_STATE.$index", it) }
             }
         }
@@ -206,6 +209,7 @@ class SessionStore(context: Context) {
                     url = bundle.getString("$KEY_URL.$index").orEmpty(),
                     title = bundle.getString("$KEY_TITLE.$index").orEmpty(),
                     scrollY = bundle.getInt("$KEY_SCROLL.$index", 0),
+                    isPrivate = bundle.getBoolean("$KEY_PRIVATE.$index", false),
                 )
             }
             if (tabs.isEmpty()) return null

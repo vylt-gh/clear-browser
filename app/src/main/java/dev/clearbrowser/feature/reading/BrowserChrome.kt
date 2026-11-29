@@ -264,28 +264,30 @@ fun ChromeSurface(
         val (frostedBackground, frostedBorder) = rememberFrostedGlassBrushes(isDark, hasBackdrop)
 
         val colorScheme = MaterialTheme.colorScheme
-        val acrylicBackground = remember(colorScheme, hasBackdrop) {
+        val neutralSurface = if (isDark) Color(0xFF1C1C1E) else Color(0xFFF4F4F4)
+        val acrylicBackground = remember(neutralSurface, hasBackdrop) {
             if (hasBackdrop) {
                 Brush.verticalGradient(
                     listOf(
-                        colorScheme.surfaceContainer.copy(alpha = 0.65f),
-                        colorScheme.surfaceContainer.copy(alpha = 0.55f),
+                        neutralSurface.copy(alpha = 0.65f),
+                        neutralSurface.copy(alpha = 0.55f),
                     )
                 )
             } else {
                 Brush.verticalGradient(
                     listOf(
-                        colorScheme.surfaceContainer.copy(alpha = 0.88f),
-                        colorScheme.surfaceContainer.copy(alpha = 0.78f),
+                        neutralSurface.copy(alpha = 0.88f),
+                        neutralSurface.copy(alpha = 0.78f),
                     )
                 )
             }
         }
-        val acrylicBorder = remember(colorScheme) {
+        val acrylicBorder = remember(isDark) {
+            val edge = if (isDark) Color.White else Color.Black
             Brush.verticalGradient(
                 listOf(
-                    colorScheme.outline.copy(alpha = 0.35f),
-                    colorScheme.outlineVariant.copy(alpha = 0.18f),
+                    edge.copy(alpha = 0.22f),
+                    edge.copy(alpha = 0.10f),
                 )
             )
         }
@@ -399,7 +401,7 @@ fun ChromeSurface(
                             shape = CircleShape,
                         )
                         .clip(CircleShape)
-                        .background(colorScheme.surfaceContainer)
+                        .background(neutralSurface)
                 }
             }
 
@@ -571,10 +573,11 @@ private fun CompactBar(
 
             val isDark = resolveIsDark(state.settings.appTheme, isSystemInDarkTheme())
             val chromeTheme = state.settings.chromeTheme
+            val neutralPillBg = if (isDark) Color(0xFF28282A) else Color(0xFFEAEAEA)
             val addressPillBackground = when (chromeTheme) {
                 ChromeTheme.CLEAR -> if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f)
-                ChromeTheme.ACRYLIC -> MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f)
-                ChromeTheme.MATERIAL -> MaterialTheme.colorScheme.surfaceContainerHigh
+                ChromeTheme.ACRYLIC -> neutralPillBg.copy(alpha = 0.72f)
+                ChromeTheme.MATERIAL -> neutralPillBg
             }
             val addressPillBorder = when (chromeTheme) {
                 ChromeTheme.CLEAR -> BorderStroke(
@@ -734,7 +737,10 @@ private fun CompactBar(
                         Popup(
                             popupPositionProvider = ChromePopupPositionProvider(LocalDensity.current),
                             onDismissRequest = onDismissMenuPopup,
-                            properties = PopupProperties(focusable = true),
+                            properties = PopupProperties(
+                                focusable = true,
+                                clippingEnabled = false,
+                            ),
                         ) {
                             ChromePopupMenu(
                                 visible = true,
@@ -858,23 +864,26 @@ private fun ExpandedOmnibox(
 }
 
 @Composable
-internal fun rememberFrostedGlassBrushes(isDark: Boolean, hasBackdrop: Boolean = false): Pair<Brush, Brush> {
+internal fun rememberFrostedGlassBrushes(
+    isDark: Boolean,
+    hasBackdrop: Boolean = false,
+): Pair<Brush, Brush> {
     return remember(isDark, hasBackdrop) {
         val background = if (hasBackdrop) {
             if (isDark) {
                 Brush.verticalGradient(
                     listOf(
-                        Color(0x88272938), // Translucent acrylic top highlight
-                        Color(0x661A1C29), // Translucent body
-                        Color(0x5512131F), // Deeper base
+                        Color(0x78181818),
+                        Color(0x55121212),
+                        Color(0x450C0C0C),
                     )
                 )
             } else {
                 Brush.verticalGradient(
                     listOf(
-                        Color(0x99FFFFFF), // Bright specular white catch
-                        Color(0x77F0F4FA), // Frosted translucent body
-                        Color(0x66DFE5F0), // Cool tinted base
+                        Color(0x94FFFFFF),
+                        Color(0x70FAFAFA),
+                        Color(0x5CEFEFEF),
                     )
                 )
             }
@@ -882,17 +891,17 @@ internal fun rememberFrostedGlassBrushes(isDark: Boolean, hasBackdrop: Boolean =
             if (isDark) {
                 Brush.verticalGradient(
                     listOf(
-                        Color(0xD8272938), // Translucent acrylic top highlight
-                        Color(0xB51A1C29), // Translucent body
-                        Color(0x9E12131F), // Deeper base
+                        Color(0xD41C1C1C),
+                        Color(0xB4141414),
+                        Color(0x9E0E0E0E),
                     )
                 )
             } else {
                 Brush.verticalGradient(
                     listOf(
-                        Color(0xF2FFFFFF), // Bright specular white catch
-                        Color(0xD4F0F4FA), // Frosted translucent body
-                        Color(0xBCDFE5F0), // Cool tinted base
+                        Color(0xF2FFFFFF),
+                        Color(0xD4F5F5F5),
+                        Color(0xBCECECEC),
                     )
                 )
             }
@@ -932,6 +941,7 @@ private fun SuggestionsCard(
     val shape = RoundedCornerShape(24.dp)
     val (frostedBackground, frostedBorder) = rememberFrostedGlassBrushes(isDark)
     val colorScheme = MaterialTheme.colorScheme
+    val neutralCardBg = if (isDark) Color(0xFF1E1E1E) else Color(0xFFF3F3F3)
 
     val cardModifier = when (chromeTheme) {
         ChromeTheme.CLEAR -> {
@@ -958,14 +968,14 @@ private fun SuggestionsCard(
             modifier
                 .shadow(elevation = 8.dp, shape = shape)
                 .clip(shape)
-                .background(colorScheme.surfaceContainerHigh.copy(alpha = 0.90f))
+                .background(neutralCardBg.copy(alpha = 0.90f))
                 .border(BorderStroke(1.dp, acrylicBorder), shape)
         }
         ChromeTheme.MATERIAL -> {
             modifier
                 .shadow(elevation = 6.dp, shape = shape)
                 .clip(shape)
-                .background(colorScheme.surfaceContainerHigh)
+                .background(neutralCardBg)
                 .border(BorderStroke(1.dp, colorScheme.outlineVariant.copy(alpha = 0.4f)), shape)
         }
     }

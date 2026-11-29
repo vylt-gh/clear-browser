@@ -1,6 +1,11 @@
 package dev.clearbrowser.feature.reading
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +27,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.AlignHorizontalLeft
 import androidx.compose.material.icons.automirrored.rounded.AlignHorizontalRight
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AlignHorizontalCenter
 import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.Check
@@ -29,10 +36,13 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenuItem
@@ -43,6 +53,7 @@ import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -74,8 +85,16 @@ import dev.clearbrowser.core.data.ChromeTheme
 import dev.clearbrowser.core.data.SearchEngine
 import dev.clearbrowser.core.data.WebTheme
 
+private enum class SettingsPage {
+    MAIN,
+    APPEARANCE,
+    BROWSING,
+    PRIVACY,
+    ABOUT,
+}
+
 /**
- * Dedicated settings bottom sheet containing full browser configuration.
+ * Dedicated settings bottom sheet organized into a clean main menu and drill-down submenus.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -110,11 +129,16 @@ fun SettingsSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val settings = state.settings
+    var currentPage by remember { mutableStateOf(SettingsPage.MAIN) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var showSitePermissions by remember { mutableStateOf(false) }
     var clearHistory by remember { mutableStateOf(true) }
     var clearCookies by remember { mutableStateOf(true) }
     var clearCache by remember { mutableStateOf(true) }
+
+    BackHandler(enabled = currentPage != SettingsPage.MAIN) {
+        currentPage = SettingsPage.MAIN
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -126,145 +150,204 @@ fun SettingsSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            // Header with back button when inside a submenu
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Settings,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(24.dp),
-                )
+                if (currentPage != SettingsPage.MAIN) {
+                    IconButton(
+                        onClick = { currentPage = SettingsPage.MAIN },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = stringResource(R.string.onboarding_back),
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(24.dp),
+                    )
+                }
                 Text(
-                    text = stringResource(R.string.settings_title),
+                    text = when (currentPage) {
+                        SettingsPage.MAIN -> stringResource(R.string.settings_title)
+                        SettingsPage.APPEARANCE -> "Appearance & Chrome"
+                        SettingsPage.BROWSING -> "Search & Browsing"
+                        SettingsPage.PRIVACY -> "Privacy & Security"
+                        SettingsPage.ABOUT -> "About & Tour"
+                    },
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
             }
 
-            DefaultBrowserRow(
-                isDefault = isDefaultBrowser,
-                onClick = onRequestDefaultBrowser,
-            )
+            AnimatedContent(
+                targetState = currentPage,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                label = "settings_page",
+            ) { page ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    when (page) {
+                        SettingsPage.MAIN -> {
+                            DefaultBrowserRow(
+                                isDefault = isDefaultBrowser,
+                                onClick = onRequestDefaultBrowser,
+                            )
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
-            SearchEngineControl(
-                selected = settings.searchEngine,
-                onSelect = onSearchEngineChange,
-            )
+                            SettingsCategoryRow(
+                                icon = Icons.Rounded.Palette,
+                                title = "Appearance & Chrome",
+                                subtitle = "${settings.chromeTheme.name.lowercase().replaceFirstChar { it.uppercase() }} bar · ${settings.appTheme.name.lowercase().replaceFirstChar { it.uppercase() }} theme · ${settings.textZoom}% zoom",
+                                onClick = { currentPage = SettingsPage.APPEARANCE },
+                            )
+                            SettingsCategoryRow(
+                                icon = Icons.Rounded.Tune,
+                                title = "Search & Browsing",
+                                subtitle = "${settings.searchEngine.label} · Scroll, gestures & layout",
+                                onClick = { currentPage = SettingsPage.BROWSING },
+                            )
+                            SettingsCategoryRow(
+                                icon = Icons.Rounded.Shield,
+                                title = "Privacy & Security",
+                                subtitle = buildString {
+                                    if (state.windowIncognito) append("Private mode on · ")
+                                    append(
+                                        if (sitePermissions.isNotEmpty()) "${sitePermissions.size} site permissions"
+                                        else "Site permissions & clear data"
+                                    )
+                                },
+                                onClick = { currentPage = SettingsPage.PRIVACY },
+                            )
+                            SettingsCategoryRow(
+                                icon = Icons.Rounded.Info,
+                                title = "About & Tour",
+                                subtitle = "Clear Browser v${dev.clearbrowser.BuildConfig.VERSION_NAME} · Welcome tour",
+                                onClick = { currentPage = SettingsPage.ABOUT },
+                            )
+                        }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+                        SettingsPage.APPEARANCE -> {
+                            ChromeThemeControl(
+                                selected = settings.chromeTheme,
+                                onSelect = onChromeThemeChange,
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                            AppThemeControl(
+                                selected = settings.appTheme,
+                                onSelect = onAppThemeChange,
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                            WebThemeControl(
+                                selected = settings.webTheme,
+                                onSelect = onWebThemeChange,
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                            TextScalingControl(
+                                selected = settings.textZoom,
+                                onSelect = onTextZoomChange,
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                            SwitchRow(
+                                title = stringResource(R.string.menu_dynamic_color),
+                                subtitle = stringResource(R.string.menu_dynamic_color_subtitle),
+                                checked = settings.dynamicColor,
+                                onCheckedChange = onDynamicColorChange,
+                            )
+                        }
 
-            ChromeThemeControl(
-                selected = settings.chromeTheme,
-                onSelect = onChromeThemeChange,
-            )
+                        SettingsPage.BROWSING -> {
+                            SearchEngineControl(
+                                selected = settings.searchEngine,
+                                onSelect = onSearchEngineChange,
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                            SwitchRow(
+                                title = stringResource(R.string.menu_auto_hide),
+                                subtitle = stringResource(R.string.menu_auto_hide_subtitle),
+                                checked = settings.autoHideChrome,
+                                onCheckedChange = onAutoHideChange,
+                            )
+                            SwitchRow(
+                                title = stringResource(R.string.menu_hide_handle),
+                                subtitle = stringResource(R.string.menu_hide_handle_subtitle),
+                                checked = settings.hideHandle,
+                                onCheckedChange = onHideHandleChange,
+                            )
+                            SwitchRow(
+                                title = stringResource(R.string.menu_pull_to_refresh),
+                                subtitle = stringResource(R.string.menu_pull_to_refresh_subtitle),
+                                checked = settings.pullToRefresh,
+                                onCheckedChange = onPullToRefreshChange,
+                            )
+                            SwitchRow(
+                                title = stringResource(R.string.settings_canopy_downloads),
+                                subtitle = stringResource(R.string.settings_canopy_downloads_subtitle),
+                                checked = settings.canopyDownloads,
+                                onCheckedChange = onCanopyDownloadsChange,
+                            )
+                            SwitchRow(
+                                title = stringResource(R.string.menu_immersive),
+                                subtitle = stringResource(R.string.menu_immersive_subtitle),
+                                checked = settings.immersiveMode,
+                                onCheckedChange = onImmersiveChange,
+                            )
+                            SwitchRow(
+                                title = stringResource(R.string.menu_desktop_site),
+                                subtitle = stringResource(R.string.menu_desktop_site_subtitle),
+                                checked = desktopSiteEnabled,
+                                onCheckedChange = onDesktopSiteChange,
+                            )
+                        }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+                        SettingsPage.PRIVACY -> {
+                            SwitchRow(
+                                title = stringResource(R.string.menu_incognito),
+                                subtitle = stringResource(R.string.menu_incognito_subtitle),
+                                checked = state.windowIncognito,
+                                onCheckedChange = onIncognitoChange,
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                            SitePermissionsRow(
+                                permissionsCount = sitePermissions.size,
+                                onClick = { showSitePermissions = true },
+                            )
+                            ClearDataRow(
+                                onClick = { showClearConfirm = true },
+                            )
+                        }
 
-            AppThemeControl(
-                selected = settings.appTheme,
-                onSelect = onAppThemeChange,
-            )
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-
-            WebThemeControl(
-                selected = settings.webTheme,
-                onSelect = onWebThemeChange,
-            )
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-
-            TextScalingControl(
-                selected = settings.textZoom,
-                onSelect = onTextZoomChange,
-            )
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-
-            SwitchRow(
-                title = stringResource(R.string.menu_auto_hide),
-                subtitle = stringResource(R.string.menu_auto_hide_subtitle),
-                checked = settings.autoHideChrome,
-                onCheckedChange = onAutoHideChange,
-            )
-            SwitchRow(
-                title = stringResource(R.string.menu_hide_handle),
-                subtitle = stringResource(R.string.menu_hide_handle_subtitle),
-                checked = settings.hideHandle,
-                onCheckedChange = onHideHandleChange,
-            )
-            SwitchRow(
-                title = stringResource(R.string.menu_pull_to_refresh),
-                subtitle = stringResource(R.string.menu_pull_to_refresh_subtitle),
-                checked = settings.pullToRefresh,
-                onCheckedChange = onPullToRefreshChange,
-            )
-            SwitchRow(
-                title = stringResource(R.string.settings_canopy_downloads),
-                subtitle = stringResource(R.string.settings_canopy_downloads_subtitle),
-                checked = settings.canopyDownloads,
-                onCheckedChange = onCanopyDownloadsChange,
-            )
-            SwitchRow(
-                title = stringResource(R.string.menu_incognito),
-                subtitle = stringResource(R.string.menu_incognito_subtitle),
-                checked = state.incognito,
-                onCheckedChange = onIncognitoChange,
-            )
-            SwitchRow(
-                title = stringResource(R.string.menu_immersive),
-                subtitle = stringResource(R.string.menu_immersive_subtitle),
-                checked = settings.immersiveMode,
-                onCheckedChange = onImmersiveChange,
-            )
-            SwitchRow(
-                title = stringResource(R.string.menu_desktop_site),
-                subtitle = stringResource(R.string.menu_desktop_site_subtitle),
-                checked = desktopSiteEnabled,
-                onCheckedChange = onDesktopSiteChange,
-            )
-            SwitchRow(
-                title = stringResource(R.string.menu_dynamic_color),
-                subtitle = stringResource(R.string.menu_dynamic_color_subtitle),
-                checked = settings.dynamicColor,
-                onCheckedChange = onDynamicColorChange,
-            )
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-
-            SitePermissionsRow(
-                permissionsCount = sitePermissions.size,
-                onClick = { showSitePermissions = true },
-            )
-
-            ClearDataRow(
-                onClick = { showClearConfirm = true },
-            )
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-
-            WelcomeTourRow(
-                onClick = onOpenOnboarding,
-            )
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-
-            AboutSection(
-                appVersion = dev.clearbrowser.BuildConfig.VERSION_NAME,
-                engineVersion = dev.clearbrowser.core.engine.ClearGeckoRuntime.geckoViewVersion,
-            )
+                        SettingsPage.ABOUT -> {
+                            WelcomeTourRow(
+                                onClick = onOpenOnboarding,
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                            AboutSection(
+                                appVersion = dev.clearbrowser.BuildConfig.VERSION_NAME,
+                                engineVersion = dev.clearbrowser.core.engine.ClearGeckoRuntime.geckoViewVersion,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -811,6 +894,56 @@ private fun WebThemeControl(
                     },
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun SettingsCategoryRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(24.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }
