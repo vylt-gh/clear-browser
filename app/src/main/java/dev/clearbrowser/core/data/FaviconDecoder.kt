@@ -53,8 +53,8 @@ object IcoParser {
         }
         if (entries.isEmpty()) return null
 
-        // Pick best entry: prefer 32px, then 48px, then 64px, then 16px, else closest to 32px
-        fun score(e: IcoEntry): Int = when (e.width) {
+        // Pick best entry: prefer 32px, then 48px, then 64px, then 16px, breaking ties by higher bpp.
+        fun sizeScore(e: IcoEntry): Int = when (e.width) {
             32 -> 100
             48 -> 90
             64 -> 80
@@ -62,31 +62,54 @@ object IcoParser {
             else -> 60 - kotlin.math.abs(e.width - 32)
         }
 
-        val best = entries.maxByOrNull { score(it) } ?: return null
-        val resOff = best.offset
-        val resSize = best.size
+        val candidates = entries.sortedWith(compareByDescending<IcoEntry> { sizeScore(it) }.thenByDescending { it.bpp })
+        for (best in candidates) {
+            parseEntry(data, best.width, best.height, best.offset, best.size)?.let { return it }
+        }
+        return null
+    }
 
-        // Check if embedded PNG (magic: 0x89, 'P', 'N', 'G')
+    private fun parseEntry(
+        data: ByteArray,
+        entryWidth: Int,
+        entryHeight: Int,
+        resOff: Int,
+        resSize: Int,
+    ): ParsedIco? {
+        val resEnd = resOff.toLong() + resSize.toLong()
+
+        // Check if embedded PNG (full 8-byte signature)
         if (resSize >= 8 &&
             data[resOff] == 0x89.toByte() &&
             data[resOff + 1] == 0x50.toByte() &&
             data[resOff + 2] == 0x4E.toByte() &&
-            data[resOff + 3] == 0x47.toByte()
+            data[resOff + 3] == 0x47.toByte() &&
+            data[resOff + 4] == 0x0D.toByte() &&
+            data[resOff + 5] == 0x0A.toByte() &&
+            data[resOff + 6] == 0x1A.toByte() &&
+            data[resOff + 7] == 0x0A.toByte()
         ) {
             val pngBytes = data.copyOfRange(resOff, resOff + resSize)
-            return ParsedIco(best.width, best.height, isPng = true, pngBytes = pngBytes)
+            return ParsedIco(entryWidth, entryHeight, isPng = true, pngBytes = pngBytes)
         }
 
-        // Parse DIB
+        // Parse DIB (use Long arithmetic to prevent signed Int overflow)
         if (resSize < 40) return null
         val headerSize = readIntLe(data, resOff)
-        if (headerSize < 40 || resOff + headerSize > data.size) return null
+        if (headerSize < 40 || headerSize.toLong() > resSize.toLong()) return null
 
         val biWidth = readIntLe(data, resOff + 4)
         val rawBiHeight = readIntLe(data, resOff + 8)
+        if (rawBiHeight == Int.MIN_VALUE) return null
+        val topDown = rawBiHeight < 0
         val biHeight = kotlin.math.abs(rawBiHeight) / 2
         val biBitCount = readShortLe(data, resOff + 14).toInt() and 0xFFFF
+        val biCompression = readIntLe(data, resOff + 16)
 
+        if (biCompression != 0) return null // BI_RGB only
+        if (biBitCount != 1 && biBitCount != 4 && biBitCount != 8 && biBitCount != 24 && biBitCount != 32) {
+            return null
+        }
         if (biWidth <= 0 || biWidth > 512 || biHeight <= 0 || biHeight > 512) return null
 
         val numColors = if (biBitCount <= 8) {
@@ -96,15 +119,19 @@ object IcoParser {
             0
         }
 
-        val palOff = resOff + headerSize
-        val xorOff = palOff + numColors * 4
-        if (xorOff > data.size) return null
+        val palOffL = resOff.toLong() + headerSize.toLong()
+        val xorOffL = palOffL + numColors.toLong() * 4L
+        val xorStrideL = ((biWidth.toLong() * biBitCount.toLong() + 31L) / 32L) * 4L
+        val andOffL = xorOffL + xorStrideL * biHeight.toLong()
+        val andStrideL = ((biWidth.toLong() + 31L) / 32L) * 4L
 
-        val xorStride = ((biWidth * biBitCount + 31) / 32) * 4
-        val andOff = xorOff + xorStride * biHeight
-        val andStride = ((biWidth + 31) / 32) * 4
-
-        if (xorOff + xorStride * biHeight > data.size) return null
+        if (xorOffL > resEnd || andOffL > resEnd) return null
+        val palOff = palOffL.toInt()
+        val xorOff = xorOffL.toInt()
+        val xorStride = xorStrideL.toInt()
+        val andOff = andOffL.toInt()
+        val andStride = andStrideL.toInt()
+        val hasAndMask = andOffL + andStrideL * biHeight.toLong() <= resEnd
 
         val palette = IntArray(numColors)
         for (c in 0 until numColors) {
@@ -120,7 +147,7 @@ object IcoParser {
 
         if (biBitCount == 32) {
             for (y in 0 until biHeight) {
-                val rowY = biHeight - 1 - y
+                val rowY = if (topDown) y else (biHeight - 1 - y)
                 val rowStart = xorOff + y * xorStride
                 for (x in 0 until biWidth) {
                     val px = rowStart + x * 4
@@ -133,9 +160,8 @@ object IcoParser {
                 }
             }
             if (!hasAlpha) {
-                val hasAndMask = andOff + andStride * biHeight <= data.size
                 for (y in 0 until biHeight) {
-                    val rowY = biHeight - 1 - y
+                    val rowY = if (topDown) y else (biHeight - 1 - y)
                     val andRow = andOff + y * andStride
                     for (x in 0 until biWidth) {
                         val a = if (hasAndMask) {
@@ -149,10 +175,9 @@ object IcoParser {
                     }
                 }
             }
-        } else if (biBitCount in listOf(1, 4, 8, 24)) {
-            val hasAndMask = andOff + andStride * biHeight <= data.size
+        } else {
             for (y in 0 until biHeight) {
-                val rowY = biHeight - 1 - y
+                val rowY = if (topDown) y else (biHeight - 1 - y)
                 val rowStart = xorOff + y * xorStride
                 val andRow = andOff + y * andStride
                 for (x in 0 until biWidth) {
@@ -189,8 +214,6 @@ object IcoParser {
                     pixels[rowY * biWidth + x] = (a shl 24) or (rgb and 0x00FFFFFF)
                 }
             }
-        } else {
-            return null
         }
 
         return ParsedIco(biWidth, biHeight, isPng = false, dibPixels = pixels)
@@ -210,31 +233,59 @@ object IcoParser {
 
 /**
  * Decodes downloaded favicon byte arrays (direct PNG/WEBP/JPEG or ICO with PNG/DIB)
- * into Android [Bitmap]s.
+ * into bounded Android [Bitmap]s to prevent image-bomb OOMs.
  */
 object FaviconDecoder {
+
+    private const val MAX_DIMENSION_PX = 256
+    private const val MAX_RAW_DIMENSION_PX = 4096
+
+    internal fun computeSampleSize(width: Int, height: Int, maxDim: Int): Int {
+        var sample = 1
+        while (width / sample > maxDim || height / sample > maxDim) {
+            sample *= 2
+        }
+        return sample
+    }
+
+    private fun decodeBounded(data: ByteArray): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        if (bounds.outWidth > MAX_RAW_DIMENSION_PX || bounds.outHeight > MAX_RAW_DIMENSION_PX) return null
+        val sample = computeSampleSize(bounds.outWidth, bounds.outHeight, MAX_DIMENSION_PX)
+        return runCatching {
+            BitmapFactory.decodeByteArray(
+                data,
+                0,
+                data.size,
+                BitmapFactory.Options().apply { inSampleSize = sample },
+            )
+        }.getOrNull()
+    }
 
     fun decode(data: ByteArray): Bitmap? {
         if (data.isEmpty()) return null
 
-        // If direct PNG (or WEBP/JPEG), try BitmapFactory first
-        val isPngMagic = data.size >= 4 &&
+        val isPngMagic = data.size >= 8 &&
             data[0] == 0x89.toByte() &&
             data[1] == 0x50.toByte() &&
             data[2] == 0x4E.toByte() &&
-            data[3] == 0x47.toByte()
+            data[3] == 0x47.toByte() &&
+            data[4] == 0x0D.toByte() &&
+            data[5] == 0x0A.toByte() &&
+            data[6] == 0x1A.toByte() &&
+            data[7] == 0x0A.toByte()
 
         if (isPngMagic) {
-            val bmp = BitmapFactory.decodeByteArray(data, 0, data.size)
-            if (bmp != null) return bmp
+            return decodeBounded(data)
         }
 
         // Try parsing as ICO container
         val parsed = runCatching { IcoParser.parse(data) }.getOrNull()
         if (parsed != null) {
             if (parsed.isPng && parsed.pngBytes != null) {
-                val bmp = BitmapFactory.decodeByteArray(parsed.pngBytes, 0, parsed.pngBytes.size)
-                if (bmp != null) return bmp
+                return decodeBounded(parsed.pngBytes)
             } else if (parsed.dibPixels != null) {
                 return runCatching {
                     Bitmap.createBitmap(parsed.dibPixels, parsed.width, parsed.height, Bitmap.Config.ARGB_8888)
@@ -242,7 +293,7 @@ object FaviconDecoder {
             }
         }
 
-        // Fallback: let BitmapFactory attempt to decode directly
-        return runCatching { BitmapFactory.decodeByteArray(data, 0, data.size) }.getOrNull()
+        // Fallback: let BitmapFactory attempt to decode directly (WEBP/JPEG/GIF/etc.)
+        return decodeBounded(data)
     }
 }

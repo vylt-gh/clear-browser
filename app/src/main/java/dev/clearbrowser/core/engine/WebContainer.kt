@@ -42,12 +42,6 @@ import android.widget.FrameLayout
  */
 class WebContainer(context: Context) : FrameLayout(context) {
 
-    init {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            importantForAutofill = IMPORTANT_FOR_AUTOFILL_YES
-        }
-    }
-
     /** True between ACTION_DOWN and ACTION_UP on the page itself. */
     var isUserTouching: Boolean = false
         private set
@@ -108,7 +102,7 @@ class WebContainer(context: Context) : FrameLayout(context) {
     @JvmOverloads
     fun reserve(boundsInWindow: RectF?, owner: String = OWNER_CHROME) {
         if (boundsInWindow == null) {
-            reservations.clear()
+            reservations.remove(owner)
             return
         }
         reservations.update(
@@ -132,17 +126,19 @@ class WebContainer(context: Context) : FrameLayout(context) {
 
     internal fun reservationCount(): Int = reservations.size
 
+    private var gestureOwnedByChrome = false
+
     @SuppressLint("ClickableViewAccessibility")
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (belongsToChrome(event)) {
-            // Decline, so the parent Compose view hit-tests it instead. The
-            // page underneath deliberately does not see these touches either:
-            // a tap on the toolbar should not also press the content behind it.
-            if (isPulling) {
-                isPulling = false
-                isPullCandidate = false
-                currentDampedOffset = 0f
-                onPullRelease?.invoke(false)
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            getLocationInWindow(locationInWindow)
+            gestureOwnedByChrome = belongsToChrome(event)
+            if (gestureOwnedByChrome) {
+                return false
+            }
+        } else if (gestureOwnedByChrome) {
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                gestureOwnedByChrome = false
             }
             return false
         }
@@ -154,7 +150,7 @@ class WebContainer(context: Context) : FrameLayout(context) {
                 downY = event.y
                 isPulling = false
                 currentDampedOffset = 0f
-                isPullCandidate = pullToRefreshEnabled && (isAtTopProvider?.invoke() != false)
+                isPullCandidate = pullToRefreshEnabled && (isAtTopProvider?.invoke() == true)
             }
             MotionEvent.ACTION_MOVE -> {
                 val pointerIndex = event.findPointerIndex(activePointerId)
@@ -207,7 +203,8 @@ class WebContainer(context: Context) : FrameLayout(context) {
                 if (isPulling) {
                     isPulling = false
                     isPullCandidate = false
-                    val triggered = currentDampedOffset >= triggerThresholdPx
+                    val triggered = event.actionMasked == MotionEvent.ACTION_UP &&
+                        currentDampedOffset >= triggerThresholdPx
                     onPullRelease?.invoke(triggered)
                     currentDampedOffset = 0f
                     val wasTouching = isUserTouching

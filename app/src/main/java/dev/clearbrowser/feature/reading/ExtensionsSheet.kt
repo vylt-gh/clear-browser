@@ -64,24 +64,9 @@ fun ExtensionsSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val coroutineScope = androidx.compose.runtime.rememberCoroutineScope()
+    val actionInFlight = androidx.compose.runtime.remember { booleanArrayOf(false) }
 
-    // Fallback if list has not emitted yet: show built-in uBlock Origin
-    val displayList = if (extensions.isEmpty()) {
-        listOf(
-            ExtensionInfo(
-                id = ClearGeckoRuntime.UBLOCK_ID,
-                name = stringResource(R.string.extensions_ublock_name),
-                version = "v1.75.4",
-                description = stringResource(R.string.extensions_ublock_desc),
-                isBuiltIn = true,
-                isEnabled = true,
-                optionsUrl = ClearGeckoRuntime.uBlockOptionsUrl,
-                baseUrl = null,
-            ),
-        )
-    } else {
-        extensions
-    }
+    val displayList = extensions
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -206,25 +191,44 @@ fun ExtensionsSheet(
                         }
 
                         // Status badge
+                        val statusBg = if (ext.isEnabled) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest
+                        }
+                        val statusFg = if (ext.isEnabled) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        val statusTextColor = if (ext.isEnabled) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f))
+                                .background(statusBg)
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
+                                imageVector = if (ext.isEnabled) Icons.Rounded.CheckCircle else Icons.Rounded.Extension,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
+                                tint = statusFg,
                                 modifier = Modifier.size(16.dp),
                             )
                             Text(
-                                text = stringResource(R.string.extensions_status_active),
+                                text = if (ext.isEnabled) {
+                                    stringResource(R.string.extensions_status_active)
+                                } else {
+                                    "Disabled"
+                                },
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                color = statusTextColor,
                             )
                         }
 
@@ -243,13 +247,20 @@ fun ExtensionsSheet(
                         ) {
                             FilledTonalButton(
                                 onClick = {
+                                    if (actionInFlight[0]) return@FilledTonalButton
+                                    actionInFlight[0] = true
                                     coroutineScope.launch {
-                                        sheetState.hide()
-                                        onOpenPopup(ext.id)
+                                        try {
+                                            sheetState.hide()
+                                            onOpenPopup(ext.id)
+                                        } finally {
+                                            actionInFlight[0] = false
+                                        }
                                     }
                                 },
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(12.dp),
+                                enabled = ext.isEnabled && !ext.baseUrl.isNullOrBlank(),
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Layers,
@@ -262,9 +273,15 @@ fun ExtensionsSheet(
 
                             OutlinedButton(
                                 onClick = {
+                                    if (actionInFlight[0]) return@OutlinedButton
+                                    actionInFlight[0] = true
                                     coroutineScope.launch {
-                                        sheetState.hide()
-                                        onOpenSettings(ext.optionsUrl.orEmpty())
+                                        try {
+                                            sheetState.hide()
+                                            onOpenSettings(ext.optionsUrl.orEmpty())
+                                        } finally {
+                                            actionInFlight[0] = false
+                                        }
                                     }
                                 },
                                 modifier = Modifier.weight(1f),
@@ -293,9 +310,15 @@ fun ExtensionsSheet(
             // Firefox Add-ons Store Card
             Card(
                 onClick = {
+                    if (actionInFlight[0]) return@Card
+                    actionInFlight[0] = true
                     coroutineScope.launch {
-                        sheetState.hide()
-                        onOpenExtensionStore()
+                        try {
+                            sheetState.hide()
+                            onOpenExtensionStore()
+                        } finally {
+                            actionInFlight[0] = false
+                        }
                     }
                 },
                 modifier = Modifier

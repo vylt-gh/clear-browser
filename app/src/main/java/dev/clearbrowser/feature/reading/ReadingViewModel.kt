@@ -257,14 +257,25 @@ class ReadingViewModel(
      * would look private while nothing about it is being kept, and it would
      * restore URLs that the user is entitled to assume are gone.
      */
+    private var faviconGeneration: Long = 0L
+
     fun onHostDestroyed(finishing: Boolean) {
         val wasIncognito = engineProfile.isIncognito
         runCatching { persistSession() }
-        if (finishing && !wasIncognito) {
-            strip.tabs.firstOrNull { it.isPrivate }?.let { privateTab ->
-                engines[privateTab.id]?.let { runCatching { it.clearProfileData() } }
+        suggestionsJob?.cancel()
+        if (finishing) {
+            faviconGeneration++
+            if (wasIncognito) {
+                engines.values.forEach { runCatching { it.clearProfileData() } }
+            } else {
+                strip.tabs.filter { it.isPrivate }.forEach { privateTab ->
+                    engines[privateTab.id]?.let { runCatching { it.clearProfileData() } }
+                }
             }
         }
+        // Always dismiss/close session-bound dialogs & popups when engines are destroyed.
+        dismissPendingDialog()
+        closeExtensionPopup()
         destroyAllEngines()
         engineAttached = false
         container = null
@@ -272,12 +283,40 @@ class ReadingViewModel(
         host = null
         if (finishing) {
             strip.clear()
+            pendingUrl = null
+            pendingUrlTabId = null
+            backdropBlurFlow.value = null
             engineProfile = BrowserProfile.DEFAULT
-            _state.value = _state.value.copy(incognito = false, windowIncognito = false)
-        } else if (wasIncognito) {
-            // Keep the profile. There is no separate colour state to drop any
-            // more, so the state needs no touch at all on this path.
-            Unit
+            _state.value = _state.value.copy(
+                url = ABOUT_NEWTAB,
+                title = "",
+                incognito = false,
+                windowIncognito = false,
+                tabs = emptyList(),
+                lastTabId = null,
+                favicons = emptyMap(),
+                jsDialog = null,
+                contextMenu = null,
+                extensionPopup = null,
+                searchSuggestions = emptyList(),
+                findInPageVisible = false,
+                isFullscreen = false,
+                topBarColor = null,
+            )
+        }
+    }
+
+    private fun dismissPendingDialog() {
+        val current = _state.value.jsDialog ?: return
+        _state.value = _state.value.copy(jsDialog = null)
+        runCatching { current.onDismiss() }
+    }
+
+    private fun showJsDialog(dialog: dev.clearbrowser.core.engine.JsDialog) {
+        val previous = _state.value.jsDialog
+        _state.value = _state.value.copy(jsDialog = dialog)
+        if (previous != null && previous !== dialog) {
+            runCatching { previous.onDismiss() }
         }
     }
 
@@ -344,6 +383,8 @@ class ReadingViewModel(
     private val fallbackQuickDial =
         MutableStateFlow<List<dev.clearbrowser.core.data.QuickDialItem>>(emptyList())
 
+    private var registeredPromptDelegate: ClearGeckoRuntime.ExtensionPromptDelegate? = null
+
     init {
         viewModelScope.launch {
             settingsStore.state.collect { settings ->
@@ -351,19 +392,35 @@ class ReadingViewModel(
                 applyTextZoom(settings.textZoom)
             }
         }
-        ClearGeckoRuntime.extensionPromptDelegate = object : ClearGeckoRuntime.ExtensionPromptDelegate {
+        val promptDelegate = object : ClearGeckoRuntime.ExtensionPromptDelegate {
+            private fun formatRequestedPermissions(
+                heading: String,
+                permissions: Array<out String>,
+                origins: Array<out String>,
+                data: Array<out String>,
+            ): String {
+                val all = buildList {
+                    addAll(permissions)
+                    addAll(origins)
+                    addAll(data.map { "Data: $it" })
+                }
+                return if (all.isNotEmpty()) {
+                    "\n\n$heading:\n• " + all.joinToString("\n• ")
+                } else {
+                    ""
+                }
+            }
+
             override fun onInstallPrompt(
                 extension: org.mozilla.geckoview.WebExtension,
                 permissions: Array<out String>,
                 origins: Array<out String>,
+                data: Array<out String>,
             ): org.mozilla.geckoview.GeckoResult<org.mozilla.geckoview.WebExtension.PermissionPromptResponse> {
                 val result = org.mozilla.geckoview.GeckoResult<org.mozilla.geckoview.WebExtension.PermissionPromptResponse>()
+                val settled = java.util.concurrent.atomic.AtomicBoolean(false)
                 val name = extension.metaData.name?.ifBlank { null } ?: extension.id
-                val permSummary = if (permissions.isNotEmpty()) {
-                    "\n\nPermissions:\n• " + permissions.joinToString("\n• ")
-                } else {
-                    ""
-                }
+                val permSummary = formatRequestedPermissions("Permissions", permissions, origins, data)
                 val dialog = dev.clearbrowser.core.engine.JsDialog(
                     title = "Install extension?",
                     message = "Add \"$name\" to Clear Browser?$permSummary",
@@ -371,19 +428,44 @@ class ReadingViewModel(
                     dismissText = "Cancel",
                     withCancel = true,
                     onAccept = {
-                        result.complete(
-                            org.mozilla.geckoview.WebExtension.PermissionPromptResponse(true, false, false),
-                        )
+                        if (settled.compareAndSet(false, true)) {
+                            result.complete(
+                                org.mozilla.geckoview.WebExtension.PermissionPromptResponse(true, false, false),
+                            )
+                        }
                     },
                     onDismiss = {
-                        result.complete(
-                            org.mozilla.geckoview.WebExtension.PermissionPromptResponse(false, false, false),
-                        )
+                        if (settled.compareAndSet(false, true)) {
+                            result.complete(
+                                org.mozilla.geckoview.WebExtension.PermissionPromptResponse(false, false, false),
+                            )
+                        }
                     },
                 )
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    _state.value = _state.value.copy(jsDialog = dialog)
-                }
+                viewModelScope.launch { showJsDialog(dialog) }
+                return result
+            }
+
+            override fun onUpdatePrompt(
+                extension: org.mozilla.geckoview.WebExtension,
+                permissions: Array<out String>,
+                origins: Array<out String>,
+                data: Array<out String>,
+            ): org.mozilla.geckoview.GeckoResult<org.mozilla.geckoview.AllowOrDeny> {
+                val result = org.mozilla.geckoview.GeckoResult<org.mozilla.geckoview.AllowOrDeny>()
+                val settled = java.util.concurrent.atomic.AtomicBoolean(false)
+                val name = extension.metaData.name?.ifBlank { null } ?: extension.id
+                val permSummary = formatRequestedPermissions("New permissions", permissions, origins, data)
+                val dialog = dev.clearbrowser.core.engine.JsDialog(
+                    title = "Update extension permissions?",
+                    message = "\"$name\" is requesting new permissions to update.$permSummary",
+                    confirmText = "Allow",
+                    dismissText = "Deny",
+                    withCancel = true,
+                    onAccept = { if (settled.compareAndSet(false, true)) result.complete(org.mozilla.geckoview.AllowOrDeny.ALLOW) },
+                    onDismiss = { if (settled.compareAndSet(false, true)) result.complete(org.mozilla.geckoview.AllowOrDeny.DENY) },
+                )
+                viewModelScope.launch { showJsDialog(dialog) }
                 return result
             }
 
@@ -391,29 +473,27 @@ class ReadingViewModel(
                 extension: org.mozilla.geckoview.WebExtension,
                 permissions: Array<out String>,
                 origins: Array<out String>,
+                data: Array<out String>,
             ): org.mozilla.geckoview.GeckoResult<org.mozilla.geckoview.AllowOrDeny> {
                 val result = org.mozilla.geckoview.GeckoResult<org.mozilla.geckoview.AllowOrDeny>()
+                val settled = java.util.concurrent.atomic.AtomicBoolean(false)
                 val name = extension.metaData.name?.ifBlank { null } ?: extension.id
-                val permSummary = if (permissions.isNotEmpty()) {
-                    "\n\nRequested permissions:\n• " + permissions.joinToString("\n• ")
-                } else {
-                    ""
-                }
+                val permSummary = formatRequestedPermissions("Requested permissions", permissions, origins, data)
                 val dialog = dev.clearbrowser.core.engine.JsDialog(
                     title = "Extension permission",
                     message = "\"$name\" is requesting additional permissions.$permSummary",
                     confirmText = "Allow",
                     dismissText = "Deny",
                     withCancel = true,
-                    onAccept = { result.complete(org.mozilla.geckoview.AllowOrDeny.ALLOW) },
-                    onDismiss = { result.complete(org.mozilla.geckoview.AllowOrDeny.DENY) },
+                    onAccept = { if (settled.compareAndSet(false, true)) result.complete(org.mozilla.geckoview.AllowOrDeny.ALLOW) },
+                    onDismiss = { if (settled.compareAndSet(false, true)) result.complete(org.mozilla.geckoview.AllowOrDeny.DENY) },
                 )
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    _state.value = _state.value.copy(jsDialog = dialog)
-                }
+                viewModelScope.launch { showJsDialog(dialog) }
                 return result
             }
         }
+        registeredPromptDelegate = promptDelegate
+        ClearGeckoRuntime.extensionPromptDelegate = promptDelegate
     }
 
     private fun applyTextZoom(zoom: Int) {
@@ -512,14 +592,26 @@ class ReadingViewModel(
         val bundle = savedSessionBundle
         savedSessionBundle = null
         val restored = bundle?.let { SessionStore.readBundle(it) }
+        // Preserve live in-memory strip (including per-tab private tabs) across config-change recreations,
+        // while still re-attaching matching saved engine states to the non-private tabs.
+        if (strip.tabs.isNotEmpty()) {
+            if (restored != null) {
+                val publicTabs = strip.tabs.filterNot { it.isPrivate }
+                publicTabs.forEachIndexed { idx, tab ->
+                    val savedTab = restored.tabs.getOrNull(idx)
+                    val engineState = restored.engineStates.getOrNull(idx)
+                    if (savedTab != null && engineState != null && savedTab.url == tab.url) {
+                        restoredStates[tab.id] = engineState
+                    }
+                }
+            }
+            ensureActiveEngine()
+            pushActiveTab()
+            return
+        }
         if (restored != null) {
             strip.clear()
             adopt(restored.tabs, restored.activeIndex, restored.engineStates)
-            return
-        }
-        if (strip.tabs.isNotEmpty()) {
-            ensureActiveEngine()
-            pushActiveTab()
             return
         }
         val session = sessionStore.load()
@@ -767,13 +859,17 @@ class ReadingViewModel(
     fun setIncognito(enabled: Boolean) {
         val target = if (enabled) BrowserProfile.INCOGNITO else BrowserProfile.DEFAULT
         if (target == engineProfile) return
+        faviconGeneration++
+        suggestionsJob?.cancel()
+        dismissPendingDialog()
+        closeExtensionPopup()
         engineProfile = target
-        // Publish the new profile before rebuilding the tabs: the new tab's
-        // first state push asks whether the page is bookmarked, and it has to
-        // see the window it is actually in.
         _state.value = _state.value.copy(
             incognito = target.isIncognito,
             windowIncognito = target.isIncognito,
+            contextMenu = null,
+            searchSuggestions = emptyList(),
+            favicons = if (target.isIncognito) emptyMap() else _state.value.favicons,
         )
 
         val leavingIncognito = target == BrowserProfile.DEFAULT
@@ -782,8 +878,6 @@ class ReadingViewModel(
         destroyAllEngines()
         strip.clear()
 
-        // Start clean in the new profile rather than replaying a private page
-        // into a normal window, where it would be written to disk.
         val reopen = if (leavingIncognito) null else carriedUrl
         newTab(if (isStartPageUrl(reopen)) "" else reopen.orEmpty())
     }
@@ -806,19 +900,12 @@ class ReadingViewModel(
      * achieve precisely what the private profile was created to avoid.
      */
     fun persistSession() {
-        // Leaving any previously saved *normal* session alone is deliberate: it
-        // belongs to the normal profile and will be restored into the normal
-        // profile. Deleting it here would only throw away the user's real
-        // session because they happened to rotate while in a private window.
+        historyStore?.flush()
+        bookmarkStore?.flush()
         if (engineProfile.isIncognito) return
         engines.values.firstOrNull()?.let { runCatching { it.flushCookies() } }
         saveScroll(strip.activeId)
 
-        // Blank tabs are kept, not filtered out. A tab the user just opened is
-        // part of what they left behind, and dropping it would silently move
-        // them to some other page on return. Whether there is anything worth
-        // saving at all is [SessionState.hasPage]'s decision: a session of
-        // nothing but blank tabs is not written, which is the cold-start case.
         var active = 0
         val nonPrivateTabs = strip.tabs.filterNot { it.isPrivate }
         val saved = nonPrivateTabs.mapIndexed { index, tab ->
@@ -837,23 +924,54 @@ class ReadingViewModel(
     /**
      * The Bundle for `onSaveInstanceState`, or null when there is nothing to say.
      *
-     * It contains the tab list as well as each engine's own state, so the two
-     * cannot drift apart between a process death and the restore. See
-     * [SessionStore.writeBundle].
+     * Never writes private/incognito tabs or Gecko session states to the Bundle,
+     * and drops oversized engine state payloads to stay under Binder limits.
      */
     fun saveWebViewState(): Bundle? {
-        val tabs = strip.tabs
-        if (tabs.isEmpty()) return null
+        if (engineProfile.isIncognito) return null
+        val publicTabs = strip.tabs.filterNot { it.isPrivate }
+        if (publicTabs.isEmpty()) return null
         saveScroll(strip.activeId)
-        val states = tabs.map { tab -> engines[tab.id]?.let { runCatching { it.saveState() }.getOrNull() } }
+        val states = publicTabs.map { tab ->
+            engines[tab.id]?.let { runCatching { it.saveState() }.getOrNull() }
+        }
+        // Budget serialized engine states to stay safely below the ~1 MB Binder limit.
+        var totalBytes = 0
+        val budgetedStates = states.map { bundle ->
+            if (bundle == null) return@map null
+            val size = runCatching {
+                val p = android.os.Parcel.obtain()
+                try {
+                    bundle.writeToParcel(p, 0)
+                    p.dataSize()
+                } finally {
+                    p.recycle()
+                }
+            }.getOrDefault(Int.MAX_VALUE)
+            if (totalBytes + size > 256 * 1024) null else {
+                totalBytes += size
+                bundle
+            }
+        }
+        val activeIndex = publicTabs.indexOfFirst { it.id == strip.activeId }.coerceAtLeast(0)
         val out = Bundle()
         SessionStore.writeBundle(
             out = out,
-            tabs = tabs.map { SavedTab(url = it.url, title = it.title, scrollY = it.scrollY, isPrivate = it.isPrivate) },
-            activeIndex = tabs.indexOfFirst { it.id == strip.activeId }.coerceAtLeast(0),
-            engineStates = states,
+            tabs = publicTabs.map { SavedTab(url = it.url, title = it.title, scrollY = it.scrollY, isPrivate = false) },
+            activeIndex = activeIndex,
+            engineStates = budgetedStates,
         )
         return out
+    }
+
+    fun openExternalUrl(url: String) {
+        if (!dev.clearbrowser.core.data.isExternalIntentUrlAllowed(url)) return
+        val active = strip.active
+        if (active != null && isStartPageUrl(active.url) && !active.isPrivate && !engineProfile.isIncognito) {
+            navigate(url)
+        } else {
+            newTab(url, isPrivate = false)
+        }
     }
 
     fun setSavedWebViewState(state: Bundle?) {
@@ -938,6 +1056,10 @@ class ReadingViewModel(
      */
     fun goToStartPage() {
         val tab = strip.active ?: return
+        pendingUrl = null
+        pendingUrlTabId = null
+        dismissPendingDialog()
+        closeExtensionPopup()
         engines.remove(tab.id)?.let { runCatching { it.destroy() } }
         strip.update(tab.id) { it.copy(url = ABOUT_NEWTAB, title = "", scrollY = 0) }
         pendingScroll.remove(tab.id)
@@ -954,6 +1076,7 @@ class ReadingViewModel(
             scrollAtTop = true,
             topBarColor = null,
             isTopBarLight = !isDarkTheme(),
+            isBookmarked = false,
             chromeMode = ChromeMode.SUMMONED,
             tabs = strip.summaries(),
         )
@@ -984,7 +1107,32 @@ class ReadingViewModel(
         if (clearHistory) {
             clearHistory()
         }
-        engines.values.forEach { runCatching { it.clearBrowsingData(clearCookies, clearCache) } }
+        if (clearCache) {
+            faviconGeneration++
+            _state.value = _state.value.copy(favicons = emptyMap())
+            viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                faviconStore?.clear()
+            }
+        }
+        val activeEngine = engines.values.firstOrNull()
+        if (activeEngine != null) {
+            runCatching { activeEngine.clearBrowsingData(clearCookies, clearCache) }
+        } else {
+            val ctx = hostActivity?.applicationContext ?: return
+            var flags = 0L
+            if (clearCookies) {
+                flags = flags or
+                    org.mozilla.geckoview.StorageController.ClearFlags.COOKIES or
+                    org.mozilla.geckoview.StorageController.ClearFlags.DOM_STORAGES or
+                    org.mozilla.geckoview.StorageController.ClearFlags.AUTH_SESSIONS
+            }
+            if (clearCache) {
+                flags = flags or org.mozilla.geckoview.StorageController.ClearFlags.ALL_CACHES
+            }
+            if (flags != 0L) {
+                runCatching { ClearGeckoRuntime.get(ctx).storageController.clearData(flags) }
+            }
+        }
     }
 
     fun setTextZoom(zoom: Int) {
@@ -1017,10 +1165,8 @@ class ReadingViewModel(
         _state.value = _state.value.copy(
             chromeMode = ChromeMode.READING,
             temporaryHandle = true,
-            // The reload menu is anchored to a button in the bar. The bar is
-            // about to leave, and a menu that came back with it would be
-            // pointing at nothing.
             reloadPopupVisible = false,
+            menuPopupVisible = false,
         )
     }
 
@@ -1029,9 +1175,10 @@ class ReadingViewModel(
             chromeMode = ChromeMode.EXPANDED,
             temporaryHandle = false,
             reloadPopupVisible = false,
+            menuPopupVisible = false,
         )
-        val initialQuery = if (_state.value.isStartPage) "" else _state.value.url
-        onOmniboxQueryChanged(initialQuery)
+        // Never send the current page's full URL (may contain tokens/queries) to the suggest API.
+        onOmniboxQueryChanged("")
     }
 
     fun collapseOmnibox() {
@@ -1148,6 +1295,12 @@ class ReadingViewModel(
                 .take(5)
                 .map { dev.clearbrowser.core.data.SearchSuggestion.Query(it) }
 
+            if (!kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]!!.isActive ||
+                _state.value.chromeMode != ChromeMode.EXPANDED ||
+                _state.value.incognito
+            ) {
+                return@launch
+            }
             _state.value = _state.value.copy(
                 searchSuggestions = localMatches + webResults,
             )
@@ -1285,7 +1438,7 @@ class ReadingViewModel(
         dev.clearbrowser.core.engine.ClearGeckoRuntime.getUBlockDashboardUrl { url ->
             val target = url ?: dev.clearbrowser.core.engine.ClearGeckoRuntime.uBlockOptionsUrl
             if (!target.isNullOrBlank()) {
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                viewModelScope.launch {
                     navigate(target)
                 }
             } else {
@@ -1315,7 +1468,13 @@ class ReadingViewModel(
     }
 
     fun closeExtensionPopup() {
-        _state.value = _state.value.copy(extensionPopup = null)
+        val current = _state.value.extensionPopup
+        if (current != null) {
+            _state.value = _state.value.copy(extensionPopup = null)
+            runCatching {
+                if (current.session.isOpen) current.session.close()
+            }
+        }
     }
 
     fun openExtensionSettings(url: String) {
@@ -1374,6 +1533,7 @@ class ReadingViewModel(
          */
         private var visitedUrl: String? = null
         private var visitedTitle: String = ""
+        private var visitToken: Long = 0L
         /** True once the load for [visitedUrl] finished, title or not. */
         private var visitCompleted = false
         /** Last URL successfully loaded or committed in this tab. */
@@ -1381,12 +1541,9 @@ class ReadingViewModel(
 
         /**
          * Start recording a visit to [url].
-         *
-         * The start page and non-web schemes never begin a visit: recording them
-         * would fill history with rows that cannot be reopened, and *show* as
-         * history with nothing behind them.
          */
         private fun beginVisit(url: String) {
+            visitToken++
             val normalized = dev.clearbrowser.core.data.normalizeWebUrl(url)
             if (normalized == null) {
                 visitedUrl = null
@@ -1437,10 +1594,11 @@ class ReadingViewModel(
             if (state == LoadState.COMPLETE) {
                 visitCompleted = true
                 val url = visitedUrl
+                val token = visitToken
                 if (url != null) {
                     viewModelScope.launch {
                         delay(TITLE_GRACE_MS)
-                        if (visitedUrl == url) flushVisit(allowUntitled = true)
+                        if (visitToken == token && visitedUrl == url) flushVisit(allowUntitled = true)
                     }
                 }
             }
@@ -1597,17 +1755,18 @@ class ReadingViewModel(
          * helper window.
          */
         override fun onNewWindowRequested(url: String) {
-            newTab(url)
+            if (!isActive) return
+            // Preserve the source tab's private mode so target=_blank / window.open
+            // can never escape incognito into normal tabs or history.
+            newTab(url, isPrivate = incognito)
         }
 
         override fun onJsDialog(dialog: dev.clearbrowser.core.engine.JsDialog) {
-            // Only the visible tab may raise a dialog: a prompt from a page the
-            // user cannot see is unanswerable in every sense.
             if (!isActive) {
                 dialog.onDismiss()
                 return
             }
-            _state.value = _state.value.copy(jsDialog = dialog)
+            showJsDialog(dialog)
         }
 
         override fun onTopBarColorSampled(color: Int, isLight: Boolean) {
@@ -1650,17 +1809,24 @@ class ReadingViewModel(
         }
 
         override fun onExtensionPopupRequested(extensionId: String, title: String, session: Any) {
-            android.util.Log.i("ClearBrowser", "onExtensionPopupRequested: ext=$extensionId, title=$title, isActive=$isActive")
-            if (!isActive) return
+            val geckoSession = session as? org.mozilla.geckoview.GeckoSession ?: return
+            if (!isActive) {
+                runCatching { if (geckoSession.isOpen) geckoSession.close() }
+                return
+            }
+            val previous = _state.value.extensionPopup
             _state.value = _state.value.copy(
                 extensionPopup = ExtensionPopupState(
                     extensionId = extensionId,
                     title = title,
-                    session = session as org.mozilla.geckoview.GeckoSession,
+                    session = geckoSession,
                 ),
                 extensionsVisible = false,
                 menuPopupVisible = false,
             )
+            if (previous != null && previous.session !== geckoSession) {
+                runCatching { if (previous.session.isOpen) previous.session.close() }
+            }
         }
 
         override fun onNavigationStateChanged(canGoBack: Boolean, canGoForward: Boolean) {
@@ -1722,33 +1888,38 @@ class ReadingViewModel(
      * for these callbacks.
      */
     private var pendingUrl: String? = null
+    private var pendingUrlTabId: Long? = null
     private var urlFlushScheduled = false
 
     private fun reportUrl(url: String) {
-        if (url == _state.value.url) return
+        if (url == _state.value.url) {
+            // Cancel any queued intermediate URL so A -> B -> A cannot revert to B.
+            pendingUrl = null
+            pendingUrlTabId = null
+            return
+        }
         pendingUrl = url
+        pendingUrlTabId = strip.activeId
         if (urlFlushScheduled) return
         urlFlushScheduled = true
         viewModelScope.launch {
             delay(URL_COALESCE_MS)
             urlFlushScheduled = false
             val latest = pendingUrl ?: return@launch
+            val targetTabId = pendingUrlTabId
             pendingUrl = null
+            pendingUrlTabId = null
+            // Drop stale URL updates if the user switched tabs while coalescing.
+            if (targetTabId != strip.activeId) return@launch
             val activeEngine = engineForActive()
             val engineCanBack = activeEngine?.canGoBack() == true
             val engineCanForward = activeEngine?.canGoForward() == true
-            if (latest == _state.value.url) {
-                _state.value = _state.value.copy(
-                    canGoBack = engineCanBack || _state.value.canGoBack,
-                    canGoForward = engineCanForward || _state.value.canGoForward,
-                )
-                return@launch
-            }
             _state.value = _state.value.copy(
                 url = latest,
-                canGoBack = engineCanBack || _state.value.canGoBack,
-                canGoForward = engineCanForward || _state.value.canGoForward,
+                canGoBack = engineCanBack,
+                canGoForward = engineCanForward,
             )
+            refreshBookmarked()
         }
     }
 
@@ -1768,6 +1939,12 @@ class ReadingViewModel(
 
     fun dismissJsDialog() {
         _state.value = _state.value.copy(jsDialog = null)
+    }
+
+    fun dismissJsDialogIfCurrent(dialog: dev.clearbrowser.core.engine.JsDialog) {
+        if (_state.value.jsDialog === dialog) {
+            _state.value = _state.value.copy(jsDialog = null)
+        }
     }
 
     // ------------------------------------------------------------- chrome mode
@@ -1835,30 +2012,42 @@ class ReadingViewModel(
                 candidateId != tab.id && strip.tabs.any { it.id == candidateId && !isStartPageUrl(it.url) }
             }
             ?: strip.tabs.lastOrNull { it.id != tab.id && !isStartPageUrl(it.url) }?.id
+        val previousDialog = _state.value.jsDialog
+        suggestionsJob?.cancel()
+        closeExtensionPopup()
+        pendingUrl = null
+        pendingUrlTabId = null
+        val isSecure = isBlank || tab.url.startsWith("https://", ignoreCase = true)
         _state.value = _state.value.copy(
             url = tab.url,
             title = tab.title,
             loadState = LoadState.IDLE,
-            secure = true,
+            secure = isSecure,
             incognito = isTabPrivate,
             windowIncognito = engineProfile.isIncognito,
             canGoBack = engine?.canGoBack() ?: false,
             canGoForward = engine?.canGoForward() ?: false,
             scrollAtTop = tab.scrollY <= AT_TOP_SLOP_PX,
             jsDialog = null,
+            contextMenu = null,
+            searchSuggestions = emptyList(),
             tabs = strip.summaries(),
             activeTabId = tab.id,
             lastTabId = resolvedLastTabId,
-            topBarColor = if (isBlank) null else _state.value.topBarColor,
+            topBarColor = null,
             isFullscreen = false,
             findInPageVisible = false,
-            // The reload menu belongs to the button that opened it, and that
-            // button belongs to the tab that is on screen.
+            findQuery = "",
+            findActiveMatch = 0,
+            findTotalMatches = 0,
             reloadPopupVisible = false,
+            menuPopupVisible = false,
         )
-        if (isBlank) {
-            backdropBlurFlow.value = null
-        } else {
+        if (previousDialog != null) {
+            runCatching { previousDialog.onDismiss() }
+        }
+        backdropBlurFlow.value = null
+        if (!isBlank) {
             engine?.sampleChromeBackdrop()
         }
         refreshBookmarked()
@@ -1866,7 +2055,11 @@ class ReadingViewModel(
 
     private fun publishTabs() {
         val summaries = strip.summaries()
-        val openHosts = summaries.mapNotNull { extractFaviconHost(it.url) }.toSet()
+        val quickDialUrls = quickDial.value.map { it.url }
+        val openHosts = (
+            summaries.filterNot { engineProfile.isIncognito || it.isPrivate }.mapNotNull { extractFaviconHost(it.url) } +
+                quickDialUrls.mapNotNull { extractFaviconHost(it) }
+            ).toSet()
         val retainedFavicons = _state.value.favicons.filterKeys { it in openHosts }
         _state.value = _state.value.copy(
             tabs = summaries,
@@ -1874,7 +2067,8 @@ class ReadingViewModel(
             favicons = retainedFavicons,
         )
         loadFaviconsForTabs(summaries)
-        loadFaviconsForUrls(quickDial.value.map { it.url }, isPrivate = engineProfile.isIncognito)
+        val isPrivateContext = engineProfile.isIncognito || _state.value.incognito
+        loadFaviconsForUrls(quickDialUrls, isPrivate = isPrivateContext)
     }
 
     fun addQuickDial(url: String, title: String) {
@@ -1891,18 +2085,25 @@ class ReadingViewModel(
         quickDialStore?.remove(url)
     }
 
+    private val inFlightFaviconKeys = mutableSetOf<String>()
+
     private fun loadFaviconsForUrls(urls: List<String>, isPrivate: Boolean) {
         val store = faviconStore ?: return
-        if (urls.isEmpty()) return
+        if (urls.isEmpty() || isPrivate) return
+        val gen = faviconGeneration
         viewModelScope.launch {
             for (url in urls) {
                 val host = extractFaviconHost(url) ?: continue
-                if (_state.value.favicons.containsKey(host)) continue
-                val bmp = store.loadFavicon(url, isPrivate = isPrivate)
-                if (bmp != null) {
-                    _state.value = _state.value.copy(
-                        favicons = _state.value.favicons + (host to bmp),
-                    )
+                if (_state.value.favicons.containsKey(host) || !inFlightFaviconKeys.add(host)) continue
+                try {
+                    val bmp = store.loadFavicon(url, isPrivate = false)
+                    if (bmp != null && gen == faviconGeneration && !engineProfile.isIncognito) {
+                        _state.value = _state.value.copy(
+                            favicons = _state.value.favicons + (host to bmp),
+                        )
+                    }
+                } finally {
+                    inFlightFaviconKeys.remove(host)
                 }
             }
         }
@@ -1910,16 +2111,23 @@ class ReadingViewModel(
 
     private fun loadFaviconsForTabs(tabs: List<Tab>) {
         val store = faviconStore ?: return
+        val gen = faviconGeneration
         viewModelScope.launch {
             val windowPrivate = engineProfile.isIncognito
             for (tab in tabs) {
+                val tabPrivate = windowPrivate || tab.isPrivate
+                if (tabPrivate) continue // Never leak private hosts into shared favicons state
                 val host = extractFaviconHost(tab.url) ?: continue
-                if (_state.value.favicons.containsKey(host)) continue
-                val bmp = store.loadFavicon(tab.url, isPrivate = windowPrivate || tab.isPrivate)
-                if (bmp != null) {
-                    _state.value = _state.value.copy(
-                        favicons = _state.value.favicons + (host to bmp),
-                    )
+                if (_state.value.favicons.containsKey(host) || !inFlightFaviconKeys.add(host)) continue
+                try {
+                    val bmp = store.loadFavicon(tab.url, isPrivate = false)
+                    if (bmp != null && gen == faviconGeneration && !engineProfile.isIncognito) {
+                        _state.value = _state.value.copy(
+                            favicons = _state.value.favicons + (host to bmp),
+                        )
+                    }
+                } finally {
+                    inFlightFaviconKeys.remove(host)
                 }
             }
         }
@@ -2055,6 +2263,14 @@ class ReadingViewModel(
         return count
     }
 
+    fun importBookmarksRaw(content: String): Int = bookmarkStore?.importBookmarks(content) ?: 0
+
+    fun recordImportedBookmarksCount(count: Int) {
+        if (count > 0) {
+            _state.value = _state.value.copy(importedBookmarksCount = count)
+        }
+    }
+
     fun revokeSitePermission(origin: String, type: String) {
         sitePermissionStore?.revoke(origin, type)
         ClearGeckoRuntime.revokePermissionFromHost(origin)
@@ -2094,7 +2310,12 @@ class ReadingViewModel(
             android.content.res.Configuration.UI_MODE_NIGHT_YES
 
     override fun onCleared() {
-        ClearGeckoRuntime.extensionPromptDelegate = null
+        if (ClearGeckoRuntime.extensionPromptDelegate === registeredPromptDelegate) {
+            ClearGeckoRuntime.extensionPromptDelegate = null
+        }
+        registeredPromptDelegate = null
+        dismissPendingDialog()
+        closeExtensionPopup()
         destroyAllEngines()
         super.onCleared()
     }

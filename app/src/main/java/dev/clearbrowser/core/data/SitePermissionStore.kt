@@ -23,56 +23,159 @@ class SitePermissionStore internal constructor(private val file: File) {
     private val _permissions = MutableStateFlow<List<SitePermission>>(emptyList())
     val permissions: StateFlow<List<SitePermission>> = _permissions.asStateFlow()
 
+    private val lock = Any()
+
     init {
         _permissions.value = readFromDisk()
     }
 
     fun recordPermission(origin: String, permissionType: String, atMillis: Long = System.currentTimeMillis()) {
-        val current = _permissions.value.toMutableList()
-        current.removeAll { it.origin == origin && it.permissionType == permissionType }
-        current.add(0, SitePermission(origin, permissionType, atMillis))
-        _permissions.value = current
-        writeToDisk(current)
+        val host = extractHost(origin)
+        if (host.isEmpty()) return
+        val cleanOrigin = originKey(origin)
+        val cleanType = permissionType.trim()
+        if (cleanOrigin.isEmpty() || cleanType.isEmpty()) return
+        val normType = cleanType.lowercase()
+        synchronized(lock) {
+            val current = _permissions.value.toMutableList()
+            current.removeAll {
+                originKey(it.origin) == cleanOrigin && it.permissionType.trim().lowercase() == normType
+            }
+            current.add(0, SitePermission(cleanOrigin, cleanType, atMillis))
+            _permissions.value = current
+            writeToDisk(current)
+        }
     }
 
     /**
      * Returns true if the given permission is already recorded for the origin/host.
+     *
+     * Matching is exact on canonical permission type, except that an existing
+     * combined "camera and microphone" / "camera_microphone" grant satisfies
+     * a single camera or microphone check. The reverse is never allowed:
+     * granting camera alone must never auto-grant camera+microphone.
      */
     fun hasPermission(origin: String, permissionType: String): Boolean {
         val cleanHost = extractHost(origin)
+        if (cleanHost.isEmpty()) return false
         val pType = permissionType.trim().lowercase()
+        if (pType.isEmpty()) return false
+        val reqSchemePort = extractSchemePort(origin)
         return _permissions.value.any {
             val entryHost = extractHost(it.origin)
+            if (entryHost != cleanHost) return@any false
+            val entrySchemePort = extractSchemePort(it.origin)
+            if (entrySchemePort != reqSchemePort && entrySchemePort != null && reqSchemePort != null) {
+                return@any false
+            }
             val entryType = it.permissionType.trim().lowercase()
-            entryHost == cleanHost && (entryType == pType || entryType.contains(pType) || pType.contains(entryType))
+            matchesPermissionType(entryType, pType)
         }
     }
 
-    private fun extractHost(raw: String): String {
-        return raw.removePrefix("http://")
-            .removePrefix("https://")
+    private fun originKey(raw: String): String {
+        val host = extractHost(raw)
+        val sp = extractSchemePort(raw)
+        return if (sp != null) "${sp.first}://$host:${sp.second}" else host
+    }
+
+    private fun matchesPermissionType(granted: String, requested: String): Boolean {
+        if (granted == requested) return true
+        val grantedIsBoth = granted == "camera_microphone" || granted == "camera and microphone"
+        val reqIsSingleMedia = requested == "camera" || requested == "microphone"
+        return grantedIsBoth && reqIsSingleMedia
+    }
+
+    private fun extractSchemePort(raw: String): Pair<String, Int>? {
+        val trimmed = raw.trim().lowercase()
+        val schemeEnd = trimmed.indexOf("://")
+        if (schemeEnd <= 0) return null
+        val scheme = trimmed.substring(0, schemeEnd)
+        val authority = trimmed.substring(schemeEnd + 3)
             .substringBefore('/')
-            .substringBefore(':')
-            .removePrefix("www.")
-            .trim()
-            .lowercase()
+            .substringBefore('?')
+            .substringBefore('#')
+            .substringAfterLast('@')
+        val portStr = if (authority.startsWith("[")) {
+            val closeIdx = authority.indexOf(']')
+            if (closeIdx >= 0 && closeIdx + 1 < authority.length && authority[closeIdx + 1] == ':') {
+                authority.substring(closeIdx + 2)
+            } else ""
+        } else {
+            authority.substringAfter(':', "")
+        }
+        val defaultPort = when (scheme) {
+            "https", "wss" -> 443
+            "http", "ws" -> 80
+            "ftp" -> 21
+            else -> -1
+        }
+        val port = portStr.toIntOrNull() ?: defaultPort
+        return scheme to port
+    }
+
+    private fun extractHost(raw: String): String {
+        val lower = raw.trim().lowercase()
+        if (lower.isEmpty()) return ""
+        val withoutScheme = when {
+            lower.startsWith("https://") -> lower.removePrefix("https://")
+            lower.startsWith("http://") -> lower.removePrefix("http://")
+            lower.contains("://") -> lower.substringAfter("://")
+            else -> lower
+        }
+        val authority = withoutScheme
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+            .substringAfterLast('@')
+        val host = if (authority.startsWith("[")) {
+            val closeIdx = authority.indexOf(']')
+            if (closeIdx >= 0) authority.substring(0, closeIdx + 1) else authority
+        } else {
+            authority.substringBefore(':')
+        }
+        return host.removePrefix("www.").trim()
     }
 
     fun revoke(origin: String, permissionType: String) {
-        val updated = _permissions.value.filterNot { it.origin == origin && it.permissionType == permissionType }
-        _permissions.value = updated
-        writeToDisk(updated)
+        val cleanKey = originKey(origin)
+        val cleanHost = extractHost(origin)
+        val hasSchemePort = extractSchemePort(origin) != null
+        val normType = permissionType.trim().lowercase()
+        synchronized(lock) {
+            val next = _permissions.value.filterNot {
+                val entryHasScheme = extractSchemePort(it.origin) != null
+                val matchesOrigin = if (hasSchemePort && entryHasScheme) {
+                    originKey(it.origin) == cleanKey
+                } else {
+                    extractHost(it.origin) == cleanHost
+                }
+                matchesOrigin && it.permissionType.trim().lowercase() == normType
+            }
+            _permissions.value = next
+            writeToDisk(next)
+        }
     }
 
     fun revokeOrigin(origin: String) {
-        val updated = _permissions.value.filterNot { it.origin == origin }
-        _permissions.value = updated
-        writeToDisk(updated)
+        val cleanKey = originKey(origin)
+        val cleanHost = extractHost(origin)
+        val hasSchemePort = extractSchemePort(origin) != null
+        synchronized(lock) {
+            val next = _permissions.value.filterNot {
+                val entryHasScheme = extractSchemePort(it.origin) != null
+                if (hasSchemePort && entryHasScheme) originKey(it.origin) == cleanKey else extractHost(it.origin) == cleanHost
+            }
+            _permissions.value = next
+            writeToDisk(next)
+        }
     }
 
     fun clearAll() {
-        _permissions.value = emptyList()
-        writeToDisk(emptyList())
+        synchronized(lock) {
+            _permissions.value = emptyList()
+            writeToDisk(emptyList())
+        }
     }
 
     private fun readFromDisk(): List<SitePermission> {

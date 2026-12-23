@@ -116,7 +116,7 @@ fun LibrarySheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var confirmClear by remember { mutableStateOf(false) }
 
-    // Intercept overscroll so LazyColumn doesn't trigger sheet dragging or jitter during fast flings.
+    // Only swallow upward overscroll so downward pull at the top still dismisses the sheet.
     val scrollConnection = remember {
         object : NestedScrollConnection {
             override fun onPostScroll(
@@ -124,7 +124,7 @@ fun LibrarySheet(
                 available: Offset,
                 source: NestedScrollSource,
             ): Offset {
-                return available.copy(x = 0f)
+                return if (available.y < 0f) Offset(0f, available.y) else Offset.Zero
             }
         }
     }
@@ -167,7 +167,7 @@ fun LibrarySheet(
     val downloadFailedLabel = stringResource(R.string.download_status_failed)
     val downloadPausedLabel = stringResource(R.string.download_status_paused)
 
-    val displayDownloads = remember(downloads) {
+    val displayDownloads = remember(downloads, downloadingLabel, downloadFailedLabel, downloadPausedLabel) {
         val now = System.currentTimeMillis()
         downloads.map { item ->
             val time = formatRelativeTime(item.timestamp, now)
@@ -337,7 +337,11 @@ fun LibrarySheet(
                                     title = item.title,
                                     subtitle = item.subtitle,
                                     removeDescription = removeDownloadDesc,
-                                    onOpen = { onOpenDownload(item.item) },
+                                    onOpen = {
+                                        if (item.item.status == DownloadManager.STATUS_SUCCESSFUL) {
+                                            onOpenDownload(item.item)
+                                        }
+                                    },
                                     onRemove = { onRemoveDownload(item.item.id) },
                                     leadingIcon = {
                                         Surface(
@@ -493,10 +497,21 @@ private fun iconForMime(mimeType: String?): androidx.compose.ui.graphics.vector.
 }
 
 private fun hostOf(url: String): String {
+    if (url.startsWith("data:", ignoreCase = true)) return "data:"
     val afterScheme = url.substringAfter("://", "")
-    if (afterScheme.isEmpty()) return url
-    val host = afterScheme.substringBefore('/')
-    return if (host.startsWith("www.")) host.substring(4) else host
+    if (afterScheme.isEmpty()) return url.substringBefore('?').substringBefore('#')
+    val authority = afterScheme
+        .substringBefore('/')
+        .substringBefore('?')
+        .substringBefore('#')
+        .substringAfterLast('@')
+    val host = if (authority.startsWith("[")) {
+        val close = authority.indexOf(']')
+        if (close >= 0) authority.substring(0, close + 1) else authority
+    } else {
+        authority.substringBefore(':')
+    }
+    return if (host.startsWith("www.", ignoreCase = true)) host.substring(4) else host
 }
 
 private val dateFormatter = ThreadLocal.withInitial {

@@ -85,7 +85,9 @@ fun ContextMenuSheet(
                         modifier = Modifier.size(24.dp),
                     )
                     Column(modifier = Modifier.weight(1f)) {
-                        val titleText = info.title ?: info.linkUrl ?: info.srcUrl.orEmpty()
+                        val titleText = info.title?.ifBlank { null }
+                            ?: info.linkUrl?.ifBlank { null }
+                            ?: info.srcUrl.orEmpty()
                         Text(
                             text = titleText,
                             style = MaterialTheme.typography.titleMedium,
@@ -93,7 +95,7 @@ fun ContextMenuSheet(
                             overflow = TextOverflow.Ellipsis,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
-                        val subText = info.linkUrl ?: info.srcUrl.orEmpty()
+                        val subText = info.linkUrl?.ifBlank { null } ?: info.srcUrl.orEmpty()
                         if (subText.isNotBlank() && subText != titleText) {
                             Text(
                                 text = subText,
@@ -107,13 +109,15 @@ fun ContextMenuSheet(
                 }
             }
 
-            info.linkUrl?.let { link ->
+            val rawLink = info.linkUrl?.takeIf { it.isNotBlank() }
+            val safeLink = rawLink?.takeIf { dev.clearbrowser.core.data.isExternalIntentUrlAllowed(it) }
+            if (safeLink != null) {
                 ContextMenuItem(
                     icon = Icons.AutoMirrored.Rounded.OpenInNew,
                     label = stringResource(R.string.context_menu_open_new_tab),
                     onClick = {
                         onDismiss()
-                        onOpenNewTab(link)
+                        onOpenNewTab(safeLink)
                     },
                 )
                 ContextMenuItem(
@@ -121,7 +125,7 @@ fun ContextMenuSheet(
                     label = stringResource(R.string.context_menu_copy_link),
                     onClick = {
                         onDismiss()
-                        onCopyLink(link)
+                        onCopyLink(safeLink)
                     },
                 )
                 ContextMenuItem(
@@ -129,13 +133,24 @@ fun ContextMenuSheet(
                     label = stringResource(R.string.context_menu_share_link),
                     onClick = {
                         onDismiss()
-                        onShareLink(link)
+                        onShareLink(safeLink)
+                    },
+                )
+            } else if (rawLink != null) {
+                ContextMenuItem(
+                    icon = Icons.Rounded.ContentCopy,
+                    label = stringResource(R.string.context_menu_copy_link),
+                    onClick = {
+                        onDismiss()
+                        onCopyLink(rawLink)
                     },
                 )
             }
 
-            if (info.isImage && info.srcUrl != null) {
-                if (info.linkUrl != null) {
+            val rawSrc = info.srcUrl?.takeIf { it.isNotBlank() }
+            val safeSrc = rawSrc?.takeIf { dev.clearbrowser.core.data.isExternalIntentUrlAllowed(it) }
+            if ((info.isImage || info.isVideo) && safeSrc != null) {
+                if (rawLink != null) {
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                 }
                 ContextMenuItem(
@@ -143,7 +158,7 @@ fun ContextMenuSheet(
                     label = stringResource(R.string.context_menu_open_image_new_tab),
                     onClick = {
                         onDismiss()
-                        onOpenNewTab(info.srcUrl)
+                        onOpenNewTab(safeSrc)
                     },
                 )
                 ContextMenuItem(
@@ -151,7 +166,7 @@ fun ContextMenuSheet(
                     label = stringResource(R.string.context_menu_download_image),
                     onClick = {
                         onDismiss()
-                        onDownload(info.srcUrl)
+                        onDownload(safeSrc)
                     },
                 )
                 ContextMenuItem(
@@ -159,7 +174,16 @@ fun ContextMenuSheet(
                     label = stringResource(R.string.context_menu_copy_image_link),
                     onClick = {
                         onDismiss()
-                        onCopyLink(info.srcUrl)
+                        onCopyLink(safeSrc)
+                    },
+                )
+            } else if (rawSrc != null && rawLink == null) {
+                ContextMenuItem(
+                    icon = Icons.Rounded.ContentCopy,
+                    label = stringResource(R.string.context_menu_copy_image_link),
+                    onClick = {
+                        onDismiss()
+                        onCopyLink(rawSrc)
                     },
                 )
             }

@@ -1,14 +1,12 @@
 package dev.clearbrowser.core.engine
 
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.PixelCopy
-import android.view.SurfaceView
 import android.view.View
-import android.view.ViewGroup
 
 /**
  * Samples the top region of the webpage on page load using [PixelCopy],
@@ -24,11 +22,20 @@ class TopBarSampler(
     private val onColorSampled: (Int, Boolean) -> Unit, // colorInt, isLight
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val workerHandler = SamplerWorker.handler
+
+    @Volatile
     private var isSampling = false
+
+    @Volatile
+    private var generation = 0L
+
     private var lastSampledUrl: String? = null
 
     fun reset() {
+        generation++
         lastSampledUrl = null
+        mainHandler.removeCallbacksAndMessages(null)
     }
 
     /**
@@ -40,81 +47,70 @@ class TopBarSampler(
         if (!force && url == lastSampledUrl) return
         if (isSampling) return
 
-        val surfaceView = findSurfaceView(root) ?: return
+        val surfaceView = findVisibleSurfaceView(root) ?: return
         val surface = surfaceView.holder.surface
         if (surface == null || !surface.isValid) return
         val width = surfaceView.width
         val height = surfaceView.height
         if (width <= 0 || height <= 0) return
 
-        isSampling = true
-
-        // Sample top 24 pixels of the webpage
+        val reqGen = generation
         val sampleHeight = 24.coerceAtMost(height)
-        val bmp = Bitmap.createBitmap(width, sampleHeight, Bitmap.Config.ARGB_8888)
         val srcRect = Rect(0, 0, width, sampleHeight)
 
+        var bmp: Bitmap? = null
+        isSampling = true
         try {
+            // Downscale straight in PixelCopy instead of allocating a full-width ARGB_8888 bitmap.
+            bmp = Bitmap.createBitmap(SAMPLE_W, SAMPLE_H, Bitmap.Config.ARGB_8888)
+            val targetBmp = bmp
             PixelCopy.request(
                 surfaceView,
                 srcRect,
-                bmp,
+                targetBmp,
                 { result ->
-                    isSampling = false
                     try {
-                        if (result == PixelCopy.SUCCESS) {
-                            val analysis = analyzeTopBarColor(bmp)
+                        if (result == PixelCopy.SUCCESS && reqGen == generation) {
+                            val analysis = analyzeTopBarColor(targetBmp)
                             if (analysis != null) {
-                                lastSampledUrl = url
-                                onColorSampled(analysis.color, analysis.isLight)
+                                mainHandler.post {
+                                    if (reqGen == generation) {
+                                        lastSampledUrl = url
+                                        onColorSampled(analysis.color, analysis.isLight)
+                                    }
+                                }
                             }
                         }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Top bar color analysis failed", e)
                     } finally {
-                        bmp.recycle()
+                        targetBmp.recycle()
+                        isSampling = false
                     }
                 },
-                mainHandler,
+                workerHandler,
             )
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
+            bmp?.recycle()
             isSampling = false
+            Log.w(TAG, "TopBarSampler PixelCopy failed", e)
         }
-    }
-
-    private fun findSurfaceView(view: View): SurfaceView? {
-        if (view is SurfaceView) return view
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) {
-                val found = findSurfaceView(view.getChildAt(i))
-                if (found != null) return found
-            }
-        }
-        return null
     }
 
     data class ColorResult(val color: Int, val isLight: Boolean)
 
-    /**
-     * Analyze top bar region:
-     * - Clusters pixels into 5-bit color buckets.
-     * - If the top cluster has >= 50% majority, returns that cluster's exact color.
-     * - Otherwise returns the average color across all valid pixels.
-     */
     internal fun analyzeTopBarColor(bitmap: Bitmap): ColorResult? {
         val w = bitmap.width
         val h = bitmap.height
-        val stepX = (w / 50).coerceAtLeast(1)
-        val stepY = 2
-
-        val pixels = ArrayList<Int>((w / stepX + 1) * (h / stepY + 1))
-        for (x in 0 until w step stepX) {
-            for (y in 0 until h step stepY) {
-                pixels.add(bitmap.getPixel(x, y))
-            }
-        }
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
         return analyzePixels(pixels)
     }
 
-    internal fun analyzePixels(pixels: List<Int>): ColorResult? {
+    internal fun analyzePixels(pixels: List<Int>): ColorResult? =
+        analyzePixels(pixels.toIntArray())
+
+    private fun analyzePixels(pixels: IntArray): ColorResult? {
         val clusterCounts = HashMap<Int, Int>()
         val clusterSumR = HashMap<Int, Long>()
         val clusterSumG = HashMap<Int, Long>()
@@ -133,7 +129,6 @@ class TopBarSampler(
             val g = (pixel ushr 8) and 0xFF
             val b = pixel and 0xFF
 
-            // 5-bit quantization key (groups close anti-aliased shades)
             val qKey = ((r / 8) shl 10) or ((g / 8) shl 5) or (b / 8)
 
             clusterCounts[qKey] = (clusterCounts[qKey] ?: 0) + 1
@@ -157,13 +152,11 @@ class TopBarSampler(
         val finalB: Int
 
         if (topCluster.value.toFloat() / validCount >= majorityThreshold) {
-            // Overwhelming majority color
             val key = topCluster.key
-            finalR = (clusterSumR[key]!! / topCluster.value).toInt()
-            finalG = (clusterSumG[key]!! / topCluster.value).toInt()
-            finalB = (clusterSumB[key]!! / topCluster.value).toInt()
+            finalR = ((clusterSumR[key] ?: 0L) / topCluster.value).toInt()
+            finalG = ((clusterSumG[key] ?: 0L) / topCluster.value).toInt()
+            finalB = ((clusterSumB[key] ?: 0L) / topCluster.value).toInt()
         } else {
-            // Mixed / diverse color: compute average
             finalR = (totalR / validCount).toInt()
             finalG = (totalG / validCount).toInt()
             finalB = (totalB / validCount).toInt()
@@ -174,5 +167,11 @@ class TopBarSampler(
         val isLight = lum > 0.45
 
         return ColorResult(color, isLight)
+    }
+
+    companion object {
+        private const val TAG = "TopBarSampler"
+        private const val SAMPLE_W = 64
+        private const val SAMPLE_H = 12
     }
 }

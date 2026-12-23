@@ -135,16 +135,16 @@ fun SettingsSheet(
     var clearCookies by remember { mutableStateOf(true) }
     var clearCache by remember { mutableStateOf(true) }
 
-    BackHandler(enabled = currentPage != SettingsPage.MAIN) {
-        currentPage = SettingsPage.MAIN
-    }
-
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
         modifier = modifier,
     ) {
+        // Must live inside ModalBottomSheet's Dialog window to intercept Back presses.
+        BackHandler(enabled = currentPage != SettingsPage.MAIN) {
+            currentPage = SettingsPage.MAIN
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -365,7 +365,9 @@ fun SettingsSheet(
             },
             text = {
                 Column(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     // Auto-accept all switch
@@ -414,12 +416,12 @@ fun SettingsSheet(
                                 "notifications" to stringResource(R.string.permission_notifications_label),
                                 "media" to stringResource(R.string.permission_camera_microphone_label),
                                 "storage" to stringResource(R.string.permission_storage_label),
-                                "features" to stringResource(R.string.permission_features_label),
                                 "xr" to stringResource(R.string.permission_xr_label),
                                 "autoplay" to stringResource(R.string.permission_autoplay_label),
                                 "protected_media" to stringResource(R.string.permission_protected_media_label),
                                 "storage_access" to stringResource(R.string.permission_storage_access_label),
                                 "local_devices" to stringResource(R.string.permission_local_devices_label),
+                                "tracking" to "Tracking",
                             )
 
                             Surface(

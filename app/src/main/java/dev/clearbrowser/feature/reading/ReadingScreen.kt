@@ -121,7 +121,7 @@ fun ReadingScreen(
     onDynamicColorChange: (Boolean) -> Unit,
     onImmersiveChange: (Boolean) -> Unit,
     onIncognitoChange: (Boolean) -> Unit,
-    onDismissJsDialog: () -> Unit,
+    onDismissJsDialog: (dev.clearbrowser.core.engine.JsDialog) -> Unit,
     onOmniboxQueryChange: (String) -> Unit = {},
     onAppThemeChange: (dev.clearbrowser.core.data.AppTheme) -> Unit = {},
     onWebThemeChange: (dev.clearbrowser.core.data.WebTheme) -> Unit = {},
@@ -193,71 +193,81 @@ fun ReadingScreen(
     val coroutineScope = rememberCoroutineScope()
     val pullOffsetAnim = remember { Animatable(0f) }
     var isRefreshing by remember { mutableStateOf(false) }
-    var hasHapticTriggered by remember { mutableStateOf(false) }
+    val hasHapticTriggered = remember { booleanArrayOf(false) }
     val density = LocalDensity.current
     val view = LocalView.current
-    var refreshJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val snapJobHolder = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
+    val refreshJobHolder = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
 
     val triggerThresholdPx = remember(density) { with(density) { 72.dp.toPx() } }
     val restingLoadingHeightPx = remember(density) { with(density) { 48.dp.toPx() } }
     val currentLoadState by rememberUpdatedState(state.loadState)
+    val currentOnReload by rememberUpdatedState(onReload)
 
     val handlePullProgress: (Float, Float) -> Unit = { offsetPx, thresholdPx ->
         if (!isRefreshing) {
-            coroutineScope.launch {
-                pullOffsetAnim.snapTo(offsetPx)
+            snapJobHolder[0]?.cancel()
+            snapJobHolder[0] = coroutineScope.launch {
+                pullOffsetAnim.snapTo(offsetPx.coerceAtLeast(0f))
             }
             if (offsetPx >= thresholdPx) {
-                if (!hasHapticTriggered) {
-                    hasHapticTriggered = true
+                if (!hasHapticTriggered[0]) {
+                    hasHapticTriggered[0] = true
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 }
             } else {
-                hasHapticTriggered = false
+                hasHapticTriggered[0] = false
             }
         }
     }
 
     val handlePullRelease: (Boolean) -> Unit = { triggered ->
-        hasHapticTriggered = false
-        refreshJob?.cancel()
+        hasHapticTriggered[0] = false
+        snapJobHolder[0]?.cancel()
         if (triggered && !isRefreshing) {
+            refreshJobHolder[0]?.cancel()
             isRefreshing = true
-            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-            refreshJob = coroutineScope.launch {
-                pullOffsetAnim.animateTo(
-                    targetValue = restingLoadingHeightPx,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMediumLow,
-                    ),
-                )
-                val start = SystemClock.uptimeMillis()
-                onReload()
+            val confirmHaptic = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                HapticFeedbackConstants.CONFIRM
+            } else {
+                HapticFeedbackConstants.VIRTUAL_KEY
+            }
+            view.performHapticFeedback(confirmHaptic)
+            refreshJobHolder[0] = coroutineScope.launch {
+                try {
+                    pullOffsetAnim.animateTo(
+                        targetValue = restingLoadingHeightPx,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow,
+                        ),
+                    )
+                    val start = SystemClock.uptimeMillis()
+                    currentOnReload()
 
-                // Wait for the reload to start and complete, ensuring a minimum display
-                // duration of 400ms and a 3.5s safety timeout so it never hangs.
-                while (currentLoadState == LoadState.LOADING || (SystemClock.uptimeMillis() - start < 400L)) {
-                    delay(50L)
-                    if (SystemClock.uptimeMillis() - start > 3500L) break
+                    while (currentLoadState == LoadState.LOADING || (SystemClock.uptimeMillis() - start < 400L)) {
+                        delay(50L)
+                        if (SystemClock.uptimeMillis() - start > 3500L) break
+                    }
+
+                    pullOffsetAnim.animateTo(
+                        targetValue = 0f,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow,
+                        ),
+                    )
+                } finally {
+                    isRefreshing = false
                 }
-
-                // Smoothly retract the canopy back to the status bar
-                pullOffsetAnim.animateTo(
-                    targetValue = 0f,
-                    animationSpec = spring(
-                        dampingRatio = 0.85f,
-                        stiffness = Spring.StiffnessMediumLow,
-                    ),
-                )
-                isRefreshing = false
             }
         } else if (!isRefreshing) {
-            refreshJob = coroutineScope.launch {
+            refreshJobHolder[0]?.cancel()
+            refreshJobHolder[0] = coroutineScope.launch {
                 pullOffsetAnim.animateTo(
                     targetValue = 0f,
                     animationSpec = spring(
-                        dampingRatio = 0.85f,
+                        dampingRatio = Spring.DampingRatioNoBouncy,
                         stiffness = Spring.StiffnessMediumLow,
                     ),
                 )
@@ -265,8 +275,9 @@ fun ReadingScreen(
         }
     }
 
-    LaunchedEffect(state.activeTabId) {
-        refreshJob?.cancel()
+    LaunchedEffect(state.activeTabId, state.isFullscreen, state.isStartPage) {
+        snapJobHolder[0]?.cancel()
+        refreshJobHolder[0]?.cancel()
         isRefreshing = false
         pullOffsetAnim.snapTo(0f)
     }
@@ -294,7 +305,7 @@ fun ReadingScreen(
                 factory = { context ->
                     WebContainer(context).apply {
                         pullToRefreshEnabled = state.settings.pullToRefresh && !state.isStartPage && !state.isFullscreen
-                        isAtTopProvider = { state.scrollAtTop && !isRefreshing }
+                        isAtTopProvider = { state.scrollAtTop && !isRefreshing && !state.isLoading }
                         onPullProgress = handlePullProgress
                         onPullRelease = handlePullRelease
                     }
@@ -302,12 +313,15 @@ fun ReadingScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(top = if (state.isFullscreen) 0.dp else statusBarTop)
-                    .offset { IntOffset(0, pullOffsetAnim.value.roundToInt()) }
+                    .offset {
+                        val y = if (state.isFullscreen) 0 else pullOffsetAnim.value.roundToInt().coerceAtLeast(0)
+                        IntOffset(0, y)
+                    }
                     .testTag("web-content"),
                 update = { holder ->
                     attachEngine(holder)
                     holder.pullToRefreshEnabled = state.settings.pullToRefresh && !state.isStartPage && !state.isFullscreen
-                    holder.isAtTopProvider = { state.scrollAtTop && !isRefreshing }
+                    holder.isAtTopProvider = { state.scrollAtTop && !isRefreshing && !state.isLoading }
                     holder.onPullProgress = handlePullProgress
                     holder.onPullRelease = handlePullRelease
                 },
@@ -447,7 +461,7 @@ fun ReadingScreen(
             state.jsDialog?.let { dialog ->
                 JsDialogHost(
                     dialog = dialog,
-                    onDismiss = onDismissJsDialog,
+                    onDismiss = { onDismissJsDialog(dialog) },
                 )
             }
 
@@ -640,10 +654,10 @@ private fun PullToRefreshCanopy(
     onOpenDownloads: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val currentPullOffset = pullOffsetAnim.value
+    val currentPullOffset = pullOffsetAnim.value.coerceAtLeast(0f)
     val density = LocalDensity.current
     val pullOffsetDp = with(density) { currentPullOffset.toDp() }
-    val canopyHeight = statusBarTop + pullOffsetDp
+    val canopyHeight = (statusBarTop + pullOffsetDp).coerceAtLeast(0.dp)
 
     Box(
         modifier = modifier
@@ -715,10 +729,12 @@ private fun PullToRefreshCanopy(
                     ),
             ) {
                 activeDownloads.forEach { download ->
-                    CanopyDownloadBar(
-                        download = download,
-                        isTopBarLight = isTopBarLight,
-                    )
+                    androidx.compose.runtime.key(download.id) {
+                        CanopyDownloadBar(
+                            download = download,
+                            isTopBarLight = isTopBarLight,
+                        )
+                    }
                 }
             }
         }

@@ -26,9 +26,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import org.mozilla.geckoview.GeckoSession
@@ -42,11 +45,9 @@ data class ExtensionPopupState(
 )
 
 /**
- * Renders an extension's interactive popup view (e.g. uBlock Origin's site-power toggle,
- * element zapper/picker, or translation popups) in a Compose bottom sheet.
- *
- * Directly tied to the active webpage's GeckoSession so content-scripts, element zapping,
- * and per-site adblock controls operate on the current page rather than an isolated tab.
+ * Renders an extension's interactive popup view in a Compose bottom sheet.
+ * Session lifetime (closing) is owned by ReadingViewModel so config changes
+ * never close an active popup session prematurely.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -56,17 +57,17 @@ fun ExtensionPopupSheet(
     modifier: Modifier = Modifier,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
 
     DisposableEffect(popup.session) {
         val originalDelegate = popup.session.contentDelegate
         popup.session.contentDelegate = object : GeckoSession.ContentDelegate {
             override fun onCloseRequest(session: GeckoSession) {
-                onDismiss()
+                currentOnDismiss()
             }
         }
         onDispose {
             popup.session.contentDelegate = originalDelegate
-            runCatching { popup.session.close() }
         }
     }
 
@@ -101,6 +102,8 @@ fun ExtensionPopupSheet(
                     text = popup.title.ifBlank { "Extension" },
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(onClick = onDismiss) {
@@ -129,11 +132,13 @@ fun ExtensionPopupSheet(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                             )
-                            setSession(popup.session)
+                            if (popup.session.isOpen) setSession(popup.session)
                         }
                     },
                     update = { view ->
-                        view.setSession(popup.session)
+                        if (popup.session.isOpen && view.session !== popup.session) {
+                            view.setSession(popup.session)
+                        }
                     },
                     onRelease = { view ->
                         view.releaseSession()

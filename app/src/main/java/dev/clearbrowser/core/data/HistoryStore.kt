@@ -29,11 +29,17 @@ import org.json.JSONObject
  */
 class HistoryStore internal constructor(private val file: File) {
 
+    private val lock = Any()
+    private val writeLock = Any()
     private val log = HistoryLog()
     private val writer = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "clear-history-writer").apply { isDaemon = true }
     }
     private val saveQueued = AtomicBoolean(false)
+
+    @Volatile
+    private var snapshotVersion: Long = 0L
+    private var writtenVersion: Long = 0L
 
     @Volatile
     private var snapshot: List<HistoryEntry> = emptyList()
@@ -44,28 +50,48 @@ class HistoryStore internal constructor(private val file: File) {
     val entries: StateFlow<List<HistoryEntry>> = _entries.asStateFlow()
 
     init {
-        log.restore(readFromDisk())
-        snapshot = log.entries
-        _entries.value = snapshot
+        synchronized(lock) {
+            log.restore(readFromDisk())
+            snapshot = log.entries
+            _entries.value = snapshot
+        }
     }
 
     fun record(url: String, title: String, atMillis: Long = System.currentTimeMillis()) {
-        if (!log.record(url, title, atMillis)) return
-        publish()
+        synchronized(lock) {
+            if (!log.record(url, title, atMillis)) return
+            publish()
+        }
     }
 
     fun remove(url: String) {
-        log.remove(url)
-        publish()
+        synchronized(lock) {
+            log.remove(url)
+            publish()
+        }
     }
 
     fun clear() {
-        log.clear()
-        publish()
+        synchronized(lock) {
+            log.clear()
+            publish()
+        }
+    }
+
+    /** Flush any pending write synchronously, serialized against the writer thread. */
+    fun flush() {
+        synchronized(writeLock) {
+            saveQueued.set(false)
+            val (ver, snap) = synchronized(lock) { snapshotVersion to snapshot }
+            if (ver > writtenVersion && writeToDisk(snap)) {
+                writtenVersion = ver
+            }
+        }
     }
 
     private fun publish() {
         snapshot = log.entries
+        snapshotVersion++
         _entries.value = snapshot
         scheduleWrite()
     }
@@ -73,11 +99,13 @@ class HistoryStore internal constructor(private val file: File) {
     private fun scheduleWrite() {
         if (!saveQueued.compareAndSet(false, true)) return
         writer.execute {
-            // Cleared before the write, not after: a visit that lands while the
-            // file is being written then queues the next pass instead of being
-            // dropped on the floor.
-            saveQueued.set(false)
-            writeToDisk(snapshot)
+            synchronized(writeLock) {
+                saveQueued.set(false)
+                val (ver, snap) = synchronized(lock) { snapshotVersion to snapshot }
+                if (ver > writtenVersion && writeToDisk(snap)) {
+                    writtenVersion = ver
+                }
+            }
         }
     }
 
@@ -107,11 +135,11 @@ class HistoryStore internal constructor(private val file: File) {
         }
     }
 
-    private fun writeToDisk(entries: List<HistoryEntry>) {
-        runCatching {
+    private fun writeToDisk(entries: List<HistoryEntry>): Boolean {
+        return runCatching {
             if (entries.isEmpty()) {
                 AtomicJsonFile.delete(file)
-                return@runCatching
+                return@runCatching true
             }
             val array = JSONArray()
             entries.forEach { entry ->
@@ -124,9 +152,10 @@ class HistoryStore internal constructor(private val file: File) {
                 )
             }
             AtomicJsonFile.write(file, array.toString())
+            true
         }.onFailure {
             Log.w(TAG, "Could not persist history", it)
-        }
+        }.getOrDefault(false)
     }
 
     companion object {

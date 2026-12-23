@@ -3,6 +3,7 @@ package dev.clearbrowser.core.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Log
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -10,6 +11,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import java.util.Collections
 import java.util.HashSet
@@ -19,19 +21,24 @@ import java.util.HashSet
  * Returns null if the URL has no host, is blank, or is an internal browser page.
  */
 fun extractFaviconHost(url: String): String? {
-    if (url.isBlank()) return null
-    if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+    val trimmed = url.trim()
+    if (trimmed.isBlank()) return null
+    if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
         return null
     }
-    val host = url.substringAfter("://")
+    val authority = trimmed.substringAfter("://")
         .substringBefore('/')
         .substringBefore('?')
         .substringBefore('#')
-        .substringBefore(':')
-        .removePrefix("www.")
+        .substringAfterLast('@')
+    val host = if (authority.startsWith("[")) {
+        authority.substringBefore(']') + "]"
+    } else {
+        authority.substringBefore(':')
+    }.removePrefix("www.")
         .trim()
         .lowercase()
-    return if (host.isBlank() || host.contains(' ') || !host.contains('.')) null else host
+    return if (host.isBlank() || host.contains(' ') || !host.contains('.') || host.contains("..")) null else host
 }
 
 /**
@@ -40,23 +47,23 @@ fun extractFaviconHost(url: String): String? {
  * Favicons are fetched directly from the visited host at `https://${host}/favicon.ico`.
  * No third-party proxy, telemetry, or lookup services are ever contacted.
  *
- * - In-memory [LruCache] keeps decoded bitmaps ready for instant tab switcher rendering.
+ * - In-memory [LruCache] is byte-bounded and never stores private-tab favicons.
  * - Disk cache stores PNGs under `cacheDir/favicons/`.
- * - Private browsing tabs never read from or write to disk.
+ * - Private browsing tabs never read from or write to memory or disk caches.
  */
 class FaviconStore(
     context: Context,
     private val diskCacheDir: File = File(context.cacheDir, "favicons"),
 ) {
-    private val memoryCache = object : LruCache<String, Bitmap>(60) {
-        override fun sizeOf(key: String, value: Bitmap): Int = 1
+    private val memoryCache = object : LruCache<String, Bitmap>(MAX_MEMORY_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount.coerceAtLeast(1)
     }
 
     private val failedHosts = Collections.synchronizedSet(HashSet<String>())
+    private val cacheLock = Any()
 
-    init {
-        diskCacheDir.mkdirs()
-    }
+    @Volatile
+    private var clearGeneration: Long = 0L
 
     /**
      * Synchronously returns cached favicon from memory if already available.
@@ -65,67 +72,152 @@ class FaviconStore(
 
     /**
      * Loads a favicon for the given URL:
-     * 1. Check memory cache.
+     * 1. Check memory cache (non-private only).
      * 2. If not private, check disk cache.
      * 3. Fetch direct from https://${host}/favicon.ico.
      * 4. Decode PNG or ICO (DIB/PNG).
-     * 5. Save to memory cache, and if not private, save to disk.
+     * 5. If not private, save to memory and disk cache.
      */
     suspend fun loadFavicon(url: String, isPrivate: Boolean = false): Bitmap? = withContext(Dispatchers.IO) {
         val host = extractFaviconHost(url) ?: return@withContext null
+        val gen = clearGeneration
 
-        // 1. Memory cache
-        memoryCache.get(host)?.let { return@withContext it }
-
-        // Negative cache check
-        if (failedHosts.contains(host)) return@withContext null
-
-        // 2. Disk cache (non-private only)
+        // Private tabs must not read or pollute shared memory/negative/disk caches.
         if (!isPrivate) {
+            // 1. Memory cache
+            memoryCache.get(host)?.let { return@withContext it }
+
+            // Negative cache check
+            if (failedHosts.contains(host)) return@withContext null
+
+            // 2. Disk cache (non-private only)
             val diskFile = File(diskCacheDir, "$host.png")
-            if (diskFile.exists() && diskFile.length() > 0) {
-                val cachedBmp = runCatching { BitmapFactory.decodeFile(diskFile.absolutePath) }.getOrNull()
-                if (cachedBmp != null) {
-                    memoryCache.put(host, cachedBmp)
-                    return@withContext cachedBmp
+            val cachedBmp = synchronized(cacheLock) {
+                if (diskFile.exists() && diskFile.length() > 0) {
+                    val decoded = runCatching { decodeBoundedFile(diskFile) }.getOrNull()
+                    if (decoded == null) diskFile.delete()
+                    decoded
                 } else {
-                    diskFile.delete()
+                    null
                 }
+            }
+            if (cachedBmp != null) {
+                synchronized(cacheLock) {
+                    if (gen == clearGeneration) memoryCache.put(host, cachedBmp)
+                }
+                return@withContext cachedBmp
             }
         }
 
         // 3. Direct network fetch
         val fetchedBytes = fetchFaviconBytes(host)
         if (fetchedBytes == null || fetchedBytes.isEmpty()) {
-            failedHosts.add(host)
+            if (!isPrivate) {
+                synchronized(cacheLock) {
+                    if (gen == clearGeneration) rememberFailure(host)
+                }
+            }
             return@withContext null
         }
 
         // 4. Decode
         val bitmap = FaviconDecoder.decode(fetchedBytes)
         if (bitmap == null) {
-            failedHosts.add(host)
+            if (!isPrivate) {
+                synchronized(cacheLock) {
+                    if (gen == clearGeneration) rememberFailure(host)
+                }
+            }
             return@withContext null
         }
 
-        // 5. Cache
-        memoryCache.put(host, bitmap)
+        // 5. Cache (non-private only, skip if clear() ran while fetching)
         if (!isPrivate) {
-            saveToDisk(host, bitmap)
+            synchronized(cacheLock) {
+                if (gen == clearGeneration) {
+                    memoryCache.put(host, bitmap)
+                }
+            }
+            saveToDisk(host, bitmap, gen)
         }
 
         return@withContext bitmap
     }
 
-    private fun saveToDisk(host: String, bitmap: Bitmap) {
-        runCatching {
-            val tempFile = File(diskCacheDir, "$host.tmp")
-            FileOutputStream(tempFile).use { out ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-            }
-            val destFile = File(diskCacheDir, "$host.png")
-            tempFile.renameTo(destFile)
+    private fun rememberFailure(host: String) {
+        if (failedHosts.size >= MAX_FAILED_HOSTS) {
+            failedHosts.clear()
         }
+        failedHosts.add(host)
+    }
+
+    private fun decodeBoundedFile(file: File): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val sample = FaviconDecoder.computeSampleSize(bounds.outWidth, bounds.outHeight, MAX_ICON_PX)
+        return BitmapFactory.decodeFile(
+            file.absolutePath,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )
+    }
+
+    private fun saveToDisk(host: String, bitmap: Bitmap, expectedGen: Long) {
+        synchronized(cacheLock) {
+            if (expectedGen != clearGeneration) return
+            val tempFile = File(diskCacheDir, "$host.${java.util.UUID.randomUUID()}.tmp")
+            runCatching {
+                diskCacheDir.mkdirs()
+                FileOutputStream(tempFile).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                val destFile = File(diskCacheDir, "$host.png")
+                if (!tempFile.renameTo(destFile)) {
+                    tempFile.delete()
+                }
+            }.onFailure {
+                tempFile.delete()
+                Log.w(TAG, "Failed to save favicon for $host", it)
+            }
+        }
+    }
+
+    private fun isSafePublicAddress(addr: InetAddress): Boolean {
+        if (addr.isLoopbackAddress ||
+            addr.isSiteLocalAddress ||
+            addr.isLinkLocalAddress ||
+            addr.isAnyLocalAddress ||
+            addr.isMulticastAddress
+        ) {
+            return false
+        }
+        val b = addr.address
+        return when (b.size) {
+            4 -> {
+                val o0 = b[0].toInt() and 0xFF
+                val o1 = b[1].toInt() and 0xFF
+                val isZeroNet = o0 == 0
+                val isCgnat = o0 == 100 && o1 in 64..127
+                !isZeroNet && !isCgnat
+            }
+            16 -> {
+                val b0 = b[0].toInt() and 0xFF
+                val b1 = b[1].toInt() and 0xFF
+                val isUla = (b0 and 0xFE) == 0xFC // fc00::/7
+                val is6to4 = b0 == 0x20 && b1 == 0x02 // 2002::/16
+                val isNat64 = b0 == 0x00 && b1 == 0x64 &&
+                    (b[2].toInt() and 0xFF) == 0xFF && (b[3].toInt() and 0xFF) == 0x9B // 64:ff9b::/96
+                !isUla && !is6to4 && !isNat64
+            }
+            else -> false
+        }
+    }
+
+    private fun isSafePublicHost(host: String): Boolean {
+        return runCatching {
+            val addresses = InetAddress.getAllByName(host)
+            addresses.isNotEmpty() && addresses.all(::isSafePublicAddress)
+        }.getOrDefault(false)
     }
 
     private fun fetchFaviconBytes(host: String): ByteArray? {
@@ -133,28 +225,26 @@ class FaviconStore(
         var redirects = 0
         val maxRedirects = 3
 
-        while (redirects <= maxRedirects) {
+        while (true) {
             var conn: HttpURLConnection? = null
             try {
                 val url = URL(currentUrl)
+                if (!url.protocol.equals("https", ignoreCase = true)) return null
+                if (!isSafePublicHost(url.host)) return null
+
                 conn = url.openConnection() as HttpURLConnection
                 conn.instanceFollowRedirects = false
                 conn.connectTimeout = 3000
                 conn.readTimeout = 3000
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android; Mobile; rv:130.0) Gecko/130.0 Clear/0.2")
                 conn.setRequestProperty("Accept", "image/png,image/x-icon,image/*,*/*;q=0.8")
 
                 val code = conn.responseCode
-                if (code in 301..308) {
-                    val location = conn.getHeaderField("Location") ?: return null
-                    currentUrl = if (location.startsWith("http://") || location.startsWith("https://")) {
-                        location
-                    } else if (location.startsWith("/")) {
-                        val base = URL(currentUrl)
-                        "${base.protocol}://${base.host}$location"
-                    } else {
-                        return null
-                    }
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    if (redirects >= maxRedirects) return null
+                    val location = conn.getHeaderField("Location")?.trim() ?: return null
+                    val resolved = runCatching { URL(url, location) }.getOrNull() ?: return null
+                    if (!resolved.protocol.equals("https", ignoreCase = true)) return null
+                    currentUrl = resolved.toString()
                     redirects++
                     continue
                 }
@@ -164,7 +254,7 @@ class FaviconStore(
                 }
 
                 val contentLength = conn.contentLength
-                if (contentLength > 512 * 1024) {
+                if (contentLength > MAX_FAVICON_BYTES) {
                     return null
                 }
 
@@ -175,12 +265,12 @@ class FaviconStore(
                     var total = 0
                     while (input.read(data).also { bytesRead = it } != -1) {
                         total += bytesRead
-                        if (total > 512 * 1024) return null
+                        if (total > MAX_FAVICON_BYTES) return null
                         buffer.write(data, 0, bytesRead)
                     }
                     return buffer.toByteArray()
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 return null
             } finally {
                 conn?.disconnect()
@@ -190,10 +280,21 @@ class FaviconStore(
     }
 
     fun clear() {
-        memoryCache.evictAll()
-        failedHosts.clear()
-        runCatching {
-            diskCacheDir.listFiles()?.forEach { it.delete() }
+        synchronized(cacheLock) {
+            clearGeneration++
+            memoryCache.evictAll()
+            failedHosts.clear()
+            runCatching {
+                diskCacheDir.listFiles()?.forEach { it.delete() }
+            }
         }
+    }
+
+    companion object {
+        private const val TAG = "FaviconStore"
+        private const val MAX_MEMORY_CACHE_BYTES = 4 * 1024 * 1024 // 4 MB
+        private const val MAX_FAILED_HOSTS = 256
+        private const val MAX_FAVICON_BYTES = 512 * 1024
+        private const val MAX_ICON_PX = 256
     }
 }

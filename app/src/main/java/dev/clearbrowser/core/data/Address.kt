@@ -31,9 +31,20 @@ fun resolveAddress(raw: String, engine: SearchEngine): String? {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return null
     if (SCHEMES.any { trimmed.startsWith(it, ignoreCase = true) }) return trimmed
-    val looksLikeHost = !trimmed.contains(' ') &&
-        (trimmed.contains('.') || trimmed.startsWith("localhost"))
+    val looksLikeHost = trimmed.none { it.isWhitespace() } &&
+        (trimmed.contains('.') ||
+            trimmed.startsWith("[") && trimmed.contains(']') ||
+            trimmed.equals("localhost", ignoreCase = true) ||
+            trimmed.startsWith("localhost:", ignoreCase = true) ||
+            trimmed.startsWith("localhost/", ignoreCase = true))
     return if (looksLikeHost) "https://$trimmed" else engine.searchUrl(trimmed)
+}
+
+/** Allowlist for untrusted external Intents arriving from other apps. */
+fun isExternalIntentUrlAllowed(url: String?): Boolean {
+    val trimmed = url?.trim() ?: return false
+    return trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("https://", ignoreCase = true)
 }
 
 /**

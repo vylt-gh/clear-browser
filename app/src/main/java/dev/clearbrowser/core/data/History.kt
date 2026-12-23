@@ -68,7 +68,8 @@ class HistoryLog(
     }
 
     fun remove(url: String) {
-        items.removeAll { it.url == url }
+        val normalized = normalizeWebUrl(url) ?: url
+        items.removeAll { it.url == normalized || it.url == url }
     }
 
     fun clear() {

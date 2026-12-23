@@ -21,11 +21,17 @@ import org.json.JSONObject
  */
 class BookmarkStore internal constructor(private val file: File) {
 
+    private val lock = Any()
+    private val writeLock = Any()
     private val list = BookmarkList()
     private val writer = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "clear-bookmarks-writer").apply { isDaemon = true }
     }
     private val saveQueued = AtomicBoolean(false)
+
+    @Volatile
+    private var snapshotVersion: Long = 0L
+    private var writtenVersion: Long = 0L
 
     @Volatile
     private var snapshot: List<Bookmark> = emptyList()
@@ -36,43 +42,65 @@ class BookmarkStore internal constructor(private val file: File) {
     val entries: StateFlow<List<Bookmark>> = _entries.asStateFlow()
 
     init {
-        list.restore(readFromDisk())
-        snapshot = list.entries
-        _entries.value = snapshot
+        synchronized(lock) {
+            list.restore(readFromDisk())
+            snapshot = list.entries
+            _entries.value = snapshot
+        }
     }
 
     /** Save the page, or remove it when it is already saved. */
     fun toggle(url: String, title: String, atMillis: Long = System.currentTimeMillis()) {
-        list.toggle(url, title, atMillis)
-        publish()
+        synchronized(lock) {
+            list.toggle(url, title, atMillis)
+            publish()
+        }
     }
 
     /** Whether [url] is saved, under the same identity [toggle] uses. */
-    fun isBookmarked(url: String): Boolean = list.isBookmarked(url)
+    fun isBookmarked(url: String): Boolean = synchronized(lock) { list.isBookmarked(url) }
 
     fun remove(url: String) {
-        list.remove(url)
-        publish()
+        synchronized(lock) {
+            list.remove(url)
+            publish()
+        }
     }
 
     fun clear() {
-        list.clear()
-        publish()
+        synchronized(lock) {
+            list.clear()
+            publish()
+        }
     }
 
     fun exportHtml(): String = BookmarkCodec.exportToHtml(snapshot)
 
     fun importBookmarks(content: String): Int {
         val parsed = BookmarkCodec.importFromHtmlOrJson(content)
-        val count = list.import(parsed)
-        if (count > 0) {
-            publish()
+        return synchronized(lock) {
+            val count = list.import(parsed)
+            if (count > 0) {
+                publish()
+            }
+            count
         }
-        return count
+    }
+
+    /** Flush any pending write synchronously, serialized against the writer thread. */
+    fun flush() {
+        synchronized(writeLock) {
+            saveQueued.set(false)
+            val (ver, snap) = synchronized(lock) { snapshotVersion to snapshot }
+            if (ver > writtenVersion && writeToDisk(snap)) {
+                writtenVersion = ver
+            }
+        }
     }
 
     private fun publish() {
         snapshot = list.entries
+        snapshotVersion++
         _entries.value = snapshot
         scheduleWrite()
     }
@@ -80,8 +108,13 @@ class BookmarkStore internal constructor(private val file: File) {
     private fun scheduleWrite() {
         if (!saveQueued.compareAndSet(false, true)) return
         writer.execute {
-            saveQueued.set(false)
-            writeToDisk(snapshot)
+            synchronized(writeLock) {
+                saveQueued.set(false)
+                val (ver, snap) = synchronized(lock) { snapshotVersion to snapshot }
+                if (ver > writtenVersion && writeToDisk(snap)) {
+                    writtenVersion = ver
+                }
+            }
         }
     }
 
@@ -109,11 +142,11 @@ class BookmarkStore internal constructor(private val file: File) {
         }
     }
 
-    private fun writeToDisk(bookmarks: List<Bookmark>) {
-        runCatching {
+    private fun writeToDisk(bookmarks: List<Bookmark>): Boolean {
+        return runCatching {
             if (bookmarks.isEmpty()) {
                 AtomicJsonFile.delete(file)
-                return@runCatching
+                return@runCatching true
             }
             val array = JSONArray()
             bookmarks.forEach { bookmark ->
@@ -126,9 +159,10 @@ class BookmarkStore internal constructor(private val file: File) {
                 )
             }
             AtomicJsonFile.write(file, array.toString())
+            true
         }.onFailure {
             Log.w(TAG, "Could not persist bookmarks", it)
-        }
+        }.getOrDefault(false)
     }
 
     companion object {

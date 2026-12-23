@@ -2,6 +2,7 @@ package dev.clearbrowser
 
 import android.app.Application
 import dev.clearbrowser.core.data.BookmarkStore
+import dev.clearbrowser.core.data.DownloadsStore
 import dev.clearbrowser.core.data.FaviconStore
 import dev.clearbrowser.core.data.HistoryStore
 import dev.clearbrowser.core.data.QuickDialStore
@@ -25,4 +26,5 @@ class ClearBrowserApp : Application() {
     val faviconStore: FaviconStore by lazy { FaviconStore(this) }
     val sitePermissions: SitePermissionStore by lazy { SitePermissionStore.forContext(this) }
     val quickDial: QuickDialStore by lazy { QuickDialStore.forContext(this) }
+    val downloads: DownloadsStore by lazy { DownloadsStore(this) }
 }

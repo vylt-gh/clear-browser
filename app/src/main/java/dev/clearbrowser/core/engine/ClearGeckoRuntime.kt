@@ -51,12 +51,21 @@ object ClearGeckoRuntime {
             extension: WebExtension,
             permissions: Array<out String>,
             origins: Array<out String>,
+            data: Array<out String> = emptyArray(),
         ): GeckoResult<WebExtension.PermissionPromptResponse>
+
+        fun onUpdatePrompt(
+            extension: WebExtension,
+            permissions: Array<out String>,
+            origins: Array<out String>,
+            data: Array<out String> = emptyArray(),
+        ): GeckoResult<AllowOrDeny> = GeckoResult.fromValue(AllowOrDeny.DENY)
 
         fun onOptionalPrompt(
             extension: WebExtension,
             permissions: Array<out String>,
             origins: Array<out String>,
+            data: Array<out String> = emptyArray(),
         ): GeckoResult<AllowOrDeny> = GeckoResult.fromValue(AllowOrDeny.DENY)
     }
 
@@ -67,6 +76,14 @@ object ClearGeckoRuntime {
 
     fun getRegisteredExtensions(): Collection<WebExtension> = registeredExtensions.values
 
+    private fun resolveUBlockOptionsUrl(ext: WebExtension): String? {
+        ext.metaData.optionsPageUrl?.takeIf { it.isNotBlank() }?.let { return it }
+        @Suppress("USELESS_ELVIS") // Platform Java field can be null at runtime despite @NonNull annotation
+        val base = ext.metaData.baseUrl ?: return null
+        if (base.isBlank()) return null
+        return if (base.endsWith("/")) "${base}dashboard.html" else "$base/dashboard.html"
+    }
+
     fun listExtensions(runtime: GeckoRuntime? = instance): GeckoResult<List<WebExtension>> {
         val rt = runtime ?: instance ?: return GeckoResult.fromValue(emptyList())
         return rt.webExtensionController.list()
@@ -76,12 +93,12 @@ object ClearGeckoRuntime {
         val rt = runtime ?: instance ?: return
         rt.webExtensionController.list().accept(
             { list ->
+                val activeIds = HashSet<String>()
                 val items = list?.map { ext ->
+                    activeIds.add(ext.id)
                     registeredExtensions[ext.id] = ext
                     val optionsUrl = ext.metaData.optionsPageUrl
-                        ?: if (ext.id == UBLOCK_ID) {
-                            ext.metaData.baseUrl.let { if (it.endsWith("/")) "${it}dashboard.html" else "$it/dashboard.html" }
-                        } else null
+                        ?: if (ext.id == UBLOCK_ID) resolveUBlockOptionsUrl(ext) else null
 
                     ExtensionInfo(
                         id = ext.id,
@@ -94,6 +111,15 @@ object ClearGeckoRuntime {
                         baseUrl = ext.metaData.baseUrl,
                     )
                 }.orEmpty()
+                val ubo = list?.find { it.id == UBLOCK_ID }
+                if (ubo == null || !ubo.metaData.enabled) {
+                    uBlockOptionsUrl = null
+                }
+                registeredExtensions.keys.retainAll(activeIds)
+                if (UBLOCK_ID !in activeIds) {
+                    uBlockExtension = null
+                    uBlockOptionsUrl = null
+                }
                 _installedExtensions.value = items
             },
             { err -> Log.e(TAG, "Failed to refresh extensions", err) },
@@ -123,7 +149,10 @@ object ClearGeckoRuntime {
         }.getOrDefault("159.0")
 
     fun revokePermissionFromHost(origin: String) {
-        val host = runCatching { android.net.Uri.parse(origin).host }.getOrNull() ?: origin
+        val trimmed = origin.trim()
+        val host = runCatching { android.net.Uri.parse(trimmed).host }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: trimmed.substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@').substringBefore(':').takeIf { it.isNotBlank() }
+            ?: return
         instance?.storageController?.clearDataFromHost(
             host,
             org.mozilla.geckoview.StorageController.ClearFlags.PERMISSIONS or
@@ -160,10 +189,9 @@ object ClearGeckoRuntime {
         rt.webExtensionController.list().accept(
             { list ->
                 val ubo = list?.find { it.id == UBLOCK_ID }
-                if (ubo != null) {
+                if (ubo != null && ubo.metaData.enabled) {
                     uBlockExtension = ubo
-                    val url = ubo.metaData.optionsPageUrl
-                        ?: ubo.metaData.baseUrl.let { if (it.endsWith("/")) "${it}dashboard.html" else "$it/dashboard.html" }
+                    val url = resolveUBlockOptionsUrl(ubo)
                     if (!url.isNullOrBlank()) {
                         uBlockOptionsUrl = url
                     }
@@ -183,12 +211,12 @@ object ClearGeckoRuntime {
         val settings = GeckoRuntimeSettings.Builder()
             .aboutConfigEnabled(dev.clearbrowser.BuildConfig.DEBUG)
             .extensionsWebAPIEnabled(true)
-            .loginAutofillEnabled(true)
+            .loginAutofillEnabled(false)
             .contentBlocking(
                 ContentBlocking.Settings.Builder()
                     .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.STRICT)
                     .antiTracking(ContentBlocking.AntiTracking.STRICT)
-                    .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_NON_TRACKERS)
+                    .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_FIRST_PARTY_AND_ISOLATE_OTHERS)
                     .cookiePurging(true)
                     .queryParameterStrippingEnabled(true)
                     .build(),
@@ -207,7 +235,7 @@ object ClearGeckoRuntime {
             ): GeckoResult<WebExtension.PermissionPromptResponse>? {
                 Log.i(TAG, "Extension install requested: ${extension.id} (${extension.metaData.name})")
                 // Pre-approved bundled extensions
-                if (extension.id == UBLOCK_ID) {
+                if (extension.id == UBLOCK_ID && extension.isBuiltIn) {
                     return GeckoResult.fromValue(
                         WebExtension.PermissionPromptResponse(
                             true, // isPermissionsGranted
@@ -218,7 +246,7 @@ object ClearGeckoRuntime {
                 }
                 val delegate = extensionPromptDelegate
                 if (delegate != null) {
-                    return delegate.onInstallPrompt(extension, permissions, origins)
+                    return delegate.onInstallPrompt(extension, permissions, origins, data)
                 }
                 Log.w(TAG, "Rejecting extension install for ${extension.id}: no prompt delegate to confirm permissions")
                 return GeckoResult.fromValue(
@@ -236,10 +264,15 @@ object ClearGeckoRuntime {
                 origins: Array<out String>,
                 data: Array<out String>,
             ): GeckoResult<AllowOrDeny>? {
-                if (extension.id == UBLOCK_ID) {
+                if (extension.id == UBLOCK_ID && extension.isBuiltIn) {
                     return GeckoResult.fromValue(AllowOrDeny.ALLOW)
                 }
-                return GeckoResult.fromValue(AllowOrDeny.ALLOW)
+                val delegate = extensionPromptDelegate
+                if (delegate != null) {
+                    return delegate.onUpdatePrompt(extension, permissions, origins, data)
+                }
+                Log.w(TAG, "Rejecting extension update for ${extension.id}: no prompt delegate to confirm new permissions")
+                return GeckoResult.fromValue(AllowOrDeny.DENY)
             }
 
             override fun onOptionalPrompt(
@@ -248,12 +281,12 @@ object ClearGeckoRuntime {
                 origins: Array<out String>,
                 data: Array<out String>,
             ): GeckoResult<AllowOrDeny>? {
-                if (extension.id == UBLOCK_ID) {
+                if (extension.id == UBLOCK_ID && extension.isBuiltIn) {
                     return GeckoResult.fromValue(AllowOrDeny.ALLOW)
                 }
                 val delegate = extensionPromptDelegate
                 if (delegate != null) {
-                    return delegate.onOptionalPrompt(extension, permissions, origins)
+                    return delegate.onOptionalPrompt(extension, permissions, origins, data)
                 }
                 return GeckoResult.fromValue(AllowOrDeny.DENY)
             }
@@ -269,6 +302,10 @@ object ClearGeckoRuntime {
             override fun onUninstalled(extension: WebExtension) {
                 Log.i(TAG, "Extension onUninstalled: ${extension.id}")
                 registeredExtensions.remove(extension.id)
+                if (extension.id == UBLOCK_ID) {
+                    uBlockExtension = null
+                    uBlockOptionsUrl = null
+                }
                 refreshExtensions(runtime)
             }
 
@@ -277,6 +314,9 @@ object ClearGeckoRuntime {
             }
 
             override fun onDisabled(extension: WebExtension) {
+                if (extension.id == UBLOCK_ID) {
+                    uBlockOptionsUrl = null
+                }
                 refreshExtensions(runtime)
             }
 
@@ -285,8 +325,7 @@ object ClearGeckoRuntime {
                 registeredExtensions[extension.id] = extension
                 if (extension.id == UBLOCK_ID) {
                     uBlockExtension = extension
-                    val url = extension.metaData.optionsPageUrl
-                        ?: extension.metaData.baseUrl.let { if (it.endsWith("/")) "${it}dashboard.html" else "$it/dashboard.html" }
+                    val url = resolveUBlockOptionsUrl(extension)
                     if (!url.isNullOrBlank()) {
                         uBlockOptionsUrl = url
                         Log.i(TAG, "uBlock dashboard URL resolved: $url")
@@ -305,9 +344,19 @@ object ClearGeckoRuntime {
                     if (extension != null) {
                         uBlockExtension = extension
                         registeredExtensions[extension.id] = extension
-                        runtime.webExtensionController.setAllowedInPrivateBrowsing(extension, true)
-                        val url = extension.metaData.optionsPageUrl
-                            ?: extension.metaData.baseUrl.let { if (it.endsWith("/")) "${it}dashboard.html" else "$it/dashboard.html" }
+                        runtime.webExtensionController.setAllowedInPrivateBrowsing(extension, true).accept(
+                            { updated ->
+                                if (updated != null) {
+                                    uBlockExtension = updated
+                                    registeredExtensions[updated.id] = updated
+                                    resolveUBlockOptionsUrl(updated)?.takeIf { it.isNotBlank() }?.let {
+                                        uBlockOptionsUrl = it
+                                    }
+                                }
+                            },
+                            { err -> Log.w(TAG, "Failed to allow uBlock in private browsing", err) },
+                        )
+                        val url = resolveUBlockOptionsUrl(extension)
                         if (!url.isNullOrBlank()) {
                             uBlockOptionsUrl = url
                         }

@@ -46,9 +46,9 @@ class TabStrip(
     initial: List<Tab> = emptyList(),
     active: Long? = null,
 ) {
-    private val _tabs = initial.toMutableList()
+    private val _tabs = initial.distinctBy { it.id }.toMutableList()
 
-    val tabs: List<Tab> get() = _tabs
+    val tabs: List<Tab> get() = _tabs.toList()
 
     var activeId: Long? = null
         private set
@@ -62,12 +62,10 @@ class TabStrip(
 
     /**
      * Add [tab] at the end without selecting it.
-     *
-     * Not selecting is the point: a tab restored from a session, or one opened
-     * from a link that the user is not ready to leave for, must not steal focus
-     * from the page they are reading.
+     * Ignores duplicate tab IDs so LazyColumn keys and lookups remain unique.
      */
     fun add(tab: Tab) {
+        if (_tabs.any { it.id == tab.id }) return
         _tabs += tab
         if (activeId == null) activeId = tab.id
     }
@@ -113,7 +111,8 @@ class TabStrip(
     fun update(id: Long, transform: (Tab) -> Tab) {
         val index = _tabs.indexOfFirst { it.id == id }
         if (index < 0) return
-        _tabs[index] = transform(_tabs[index])
+        val existing = _tabs[index]
+        _tabs[index] = transform(existing).copy(id = existing.id)
     }
 
     /** The same list, shaped for the state object the chrome reads. */

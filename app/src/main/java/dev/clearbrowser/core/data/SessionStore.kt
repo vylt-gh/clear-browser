@@ -66,12 +66,19 @@ class SessionStore(context: Context) {
     private val file = File(context.filesDir, FILE_NAME)
 
     fun save(state: SessionState) {
-        if (!state.hasPage) {
+        val publicTabs = state.tabs.filterNot { it.isPrivate }
+        if (publicTabs.none { it.url.isNotBlank() }) {
             clear()
             return
         }
+        val activePublicIndex = if (state.activeIndex in state.tabs.indices && !state.tabs[state.activeIndex].isPrivate) {
+            state.tabs.take(state.activeIndex).count { !it.isPrivate }
+        } else {
+            0
+        }.coerceIn(0, (publicTabs.size - 1).coerceAtLeast(0))
+
         val tabs = JSONArray()
-        state.tabs.forEach { tab ->
+        publicTabs.forEach { tab ->
             tabs.put(
                 JSONObject().apply {
                     put(KEY_URL, tab.url)
@@ -82,28 +89,12 @@ class SessionStore(context: Context) {
         }
         val json = JSONObject().apply {
             put(KEY_TABS, tabs)
-            put(KEY_ACTIVE, state.activeIndex)
+            put(KEY_ACTIVE, activePublicIndex)
             put(KEY_SAVED_AT, state.savedAtMillis)
         }
-        // Write to a sibling and rename, so a kill mid-write cannot leave a
-        // half-written file that fails to parse on next launch.
-        //
-        // The temp name is derived from the *full* path, not from FILE_NAME
-        // again: FILE_NAME is relative ("session/last.json"), so re-joining it
-        // onto the parent directory produces "session/session/last.json.tmp",
-        // which does not exist. That write throws, and a bare runCatching
-        // swallows it, so the session silently never persists.
-        val temp = File(file.absolutePath + ".tmp")
         runCatching {
-            file.parentFile?.mkdirs()
-            temp.writeText(json.toString())
-            if (!temp.renameTo(file)) {
-                file.writeText(json.toString())
-                temp.delete()
-            }
+            AtomicJsonFile.write(file, json.toString())
         }.onFailure {
-            // Never let session persistence fail silently. If this is empty,
-            // session restore is quietly broken and nothing else says so.
             Log.w(TAG, "Could not persist session", it)
         }
     }
@@ -111,8 +102,8 @@ class SessionStore(context: Context) {
     fun load(): SessionState {
         val text = runCatching { file.readText() }.getOrNull() ?: return SessionState.EMPTY
         return runCatching { parse(text) }.getOrElse {
-            // A corrupt file must not stop the browser starting.
-            runCatching { file.delete() }
+            Log.w(TAG, "Discarding corrupt session file", it)
+            runCatching { AtomicJsonFile.delete(file) }
             SessionState.EMPTY
         }
     }
@@ -122,6 +113,8 @@ class SessionStore(context: Context) {
         val tabs = json.optJSONArray(KEY_TABS)?.let { array ->
             (0 until array.length()).mapNotNull { i ->
                 val tab = array.optJSONObject(i) ?: return@mapNotNull null
+                val isPrivate = tab.optBoolean(KEY_PRIVATE, false)
+                if (isPrivate) return@mapNotNull null
                 SavedTab(
                     // A blank URL is a real tab -- a fresh one the user had open.
                     // Dropping it would renumber the session and point
@@ -129,6 +122,7 @@ class SessionStore(context: Context) {
                     url = tab.optString(KEY_URL),
                     title = tab.optString(KEY_TITLE),
                     scrollY = tab.optInt(KEY_SCROLL, 0),
+                    isPrivate = false,
                 )
             }
         }
@@ -149,11 +143,7 @@ class SessionStore(context: Context) {
     }
 
     fun clear() {
-        runCatching { file.delete() }
-        // Same path derivation as the write, for the same reason: FILE_NAME is
-        // relative, so joining it onto the parent directory again would point
-        // at a file that does not exist and leave the temp file behind.
-        runCatching { File(file.absolutePath + ".tmp").delete() }
+        runCatching { AtomicJsonFile.delete(file) }
     }
 
     companion object {
@@ -189,14 +179,27 @@ class SessionStore(context: Context) {
             activeIndex: Int,
             engineStates: List<Bundle?>,
         ) {
-            out.putInt(BUNDLE_COUNT, tabs.size)
-            out.putInt(BUNDLE_ACTIVE, activeIndex)
-            tabs.forEachIndexed { index, tab ->
+            // Clear previous session keys so reusing a Bundle never leaks stale state entries.
+            val prevCount = out.getInt(BUNDLE_COUNT, 0)
+            for (i in 0 until prevCount) {
+                out.remove("$KEY_URL.$i")
+                out.remove("$KEY_TITLE.$i")
+                out.remove("$KEY_SCROLL.$i")
+                out.remove("$KEY_PRIVATE.$i")
+                out.remove("$BUNDLE_STATE.$i")
+            }
+            val publicEntries = tabs.mapIndexedNotNull { idx, tab ->
+                if (tab.isPrivate) null else Triple(idx, tab, engineStates.getOrNull(idx))
+            }
+            val activePublic = publicEntries.indexOfFirst { it.first == activeIndex }.coerceAtLeast(0)
+            out.putInt(BUNDLE_COUNT, publicEntries.size)
+            out.putInt(BUNDLE_ACTIVE, activePublic)
+            publicEntries.forEachIndexed { index, (_, tab, state) ->
                 out.putString("$KEY_URL.$index", tab.url)
                 out.putString("$KEY_TITLE.$index", tab.title)
                 out.putInt("$KEY_SCROLL.$index", tab.scrollY)
-                out.putBoolean("$KEY_PRIVATE.$index", tab.isPrivate)
-                engineStates.getOrNull(index)?.let { out.putBundle("$BUNDLE_STATE.$index", it) }
+                out.putBoolean("$KEY_PRIVATE.$index", false)
+                state?.let { out.putBundle("$BUNDLE_STATE.$index", it) }
             }
         }
 
@@ -204,19 +207,24 @@ class SessionStore(context: Context) {
         fun readBundle(bundle: Bundle): Restored? {
             val count = bundle.getInt(BUNDLE_COUNT, 0)
             if (count <= 0) return null
-            val tabs = (0 until count).mapNotNull { index ->
-                SavedTab(
-                    url = bundle.getString("$KEY_URL.$index").orEmpty(),
-                    title = bundle.getString("$KEY_TITLE.$index").orEmpty(),
-                    scrollY = bundle.getInt("$KEY_SCROLL.$index", 0),
-                    isPrivate = bundle.getBoolean("$KEY_PRIVATE.$index", false),
-                )
+            val allEntries = (0 until count).mapNotNull { index ->
+                if (bundle.getBoolean("$KEY_PRIVATE.$index", false)) return@mapNotNull null
+                index to (
+                    SavedTab(
+                        url = bundle.getString("$KEY_URL.$index").orEmpty(),
+                        title = bundle.getString("$KEY_TITLE.$index").orEmpty(),
+                        scrollY = bundle.getInt("$KEY_SCROLL.$index", 0),
+                        isPrivate = false,
+                    ) to bundle.getBundle("$BUNDLE_STATE.$index")
+                    )
             }
-            if (tabs.isEmpty()) return null
+            if (allEntries.isEmpty()) return null
+            val requestedActive = bundle.getInt(BUNDLE_ACTIVE, 0)
+            val resolvedActive = allEntries.indexOfFirst { it.first == requestedActive }.coerceAtLeast(0)
             return Restored(
-                tabs = tabs,
-                activeIndex = bundle.getInt(BUNDLE_ACTIVE, 0).coerceIn(0, tabs.lastIndex),
-                engineStates = (0 until count).map { bundle.getBundle("$BUNDLE_STATE.$it") },
+                tabs = allEntries.map { it.second.first },
+                activeIndex = resolvedActive,
+                engineStates = allEntries.map { it.second.second },
             )
         }
     }

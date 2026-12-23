@@ -72,8 +72,10 @@ fun ReloadPopup(
     chromeTheme: ChromeTheme = ChromeTheme.CLEAR,
 ) {
     if (!visible) return
+    val density = LocalDensity.current
+    val positionProvider = androidx.compose.runtime.remember(density) { ReloadPopupPositionProvider(density) }
     Popup(
-        popupPositionProvider = ReloadPopupPositionProvider(LocalDensity.current),
+        popupPositionProvider = positionProvider,
         onDismissRequest = onDismiss,
         properties = PopupProperties(
             focusable = true,
@@ -117,8 +119,11 @@ class ReloadPopupPositionProvider(
         }
 
         val anchorCentre = anchorBounds.left + anchorBounds.width / 2
-        val bubbleRight = anchorCentre + arrowInsetPx
-        val left = bubbleRight - popupContentSize.width
+        val left = if (layoutDirection == LayoutDirection.Rtl) {
+            anchorCentre - arrowInsetPx
+        } else {
+            anchorCentre + arrowInsetPx - popupContentSize.width
+        }
         val maxLeft = (windowSize.width - popupContentSize.width - marginPx).coerceAtLeast(marginPx)
         val x = left.coerceIn(marginPx, maxLeft)
 

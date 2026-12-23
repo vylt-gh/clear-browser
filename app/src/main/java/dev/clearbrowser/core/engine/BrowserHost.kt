@@ -31,7 +31,7 @@ interface BrowserHost {
     fun requestPermissions(permissions: List<String>, onResult: (Map<String, Boolean>) -> Unit)
 
     /** Hand a download off to the system. */
-    fun startDownload(request: DownloadRequest)
+    fun startDownload(request: DownloadRequest): Boolean = false
 }
 
 /** What the page asked for in `<input type="file">`. */
@@ -54,4 +54,5 @@ data class DownloadRequest(
     val contentLength: Long,
     /** Best filename we can infer from the URL or `Content-Disposition`. */
     val suggestedFilename: String?,
+    val isPrivate: Boolean = false,
 )

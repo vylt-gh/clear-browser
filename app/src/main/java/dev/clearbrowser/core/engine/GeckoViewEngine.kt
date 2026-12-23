@@ -35,10 +35,19 @@ class GeckoViewEngine(
     private val sitePermissionStore: dev.clearbrowser.core.data.SitePermissionStore = dev.clearbrowser.core.data.SitePermissionStore.forContext(context),
 ) : Engine {
 
+    private var findGeneration: Long = 0L
+    @Volatile
+    private var pendingScrollUpdate: GeckoSession.ScrollPositionUpdate? = null
+    private var scrollDispatchScheduled = false
+    private val samplerHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
     private val geckoView = GeckoView(context).apply {
-        setAutofillEnabled(true)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_YES
+        val allowAutofill = !profile.isIncognito
+        setAutofillEnabled(allowAutofill)
+        importantForAutofill = if (allowAutofill) {
+            android.view.View.IMPORTANT_FOR_AUTOFILL_YES
+        } else {
+            android.view.View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         }
     }
     private val session: GeckoSession
@@ -64,20 +73,21 @@ class GeckoViewEngine(
     }
 
     private val contextId: String? = if (profile.isIncognito) {
-        "private_${profile.name}"
+        "private_${java.util.UUID.randomUUID()}"
     } else {
-        profile.name
+        profile.profileName
     }
 
     override var desktopUserAgentEnabled: Boolean = false
         set(value) {
+            if (field == value) return
             field = value
             session.settings.userAgentMode = if (value) {
                 GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
             } else {
                 GeckoSessionSettings.USER_AGENT_MODE_MOBILE
             }
-            if (active) session.reload()
+            if (active && session.isOpen && !currentUrlString.isNullOrBlank()) session.reload()
         }
 
     init {
@@ -154,16 +164,17 @@ class GeckoViewEngine(
     }
 
     private fun installExtensionActionDelegates() {
+        // Use session-scoped delegates ONLY; setting ext.setActionDelegate globally
+        // overwrites other tabs' delegates and leaks destroyed Activity/Engine references.
         ClearGeckoRuntime.getRegisteredExtensions().forEach { ext ->
             val delegate = createActionDelegate(ext)
-            ext.setActionDelegate(delegate)
             session.webExtensionController.setActionDelegate(ext, delegate)
         }
         ClearGeckoRuntime.listExtensions(runtime).accept(
             { extensions ->
+                if (!session.isOpen) return@accept
                 extensions?.forEach { ext ->
                     val delegate = createActionDelegate(ext)
-                    ext.setActionDelegate(delegate)
                     session.webExtensionController.setActionDelegate(ext, delegate)
                 }
             },
@@ -179,20 +190,13 @@ class GeckoViewEngine(
                 perms: List<GeckoSession.PermissionDelegate.ContentPermission>,
                 hasUserGesture: Boolean,
             ) {
-                if (currentUrlString != null && !url.isNullOrBlank() && currentUrlString != url) {
-                    navigationDepth++
-                }
                 currentUrlString = url
                 listener.onUrlChanged(url.orEmpty())
             }
 
             override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
                 currentCanGoBack = canGoBack
-                if (canGoBack) {
-                    navigationDepth = navigationDepth.coerceAtLeast(1)
-                } else {
-                    navigationDepth = 0
-                }
+                navigationDepth = if (canGoBack) navigationDepth.coerceAtLeast(1) else 0
                 mainHandler.post {
                     listener.onNavigationStateChanged(canGoBack, currentCanGoForward)
                 }
@@ -206,8 +210,9 @@ class GeckoViewEngine(
             }
 
             override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
-                val handled = handleUrl(uri)
-                if (!handled) {
+                // Only open http/https targets from window.open; never launch arbitrary external intents.
+                val scheme = uri.trim().substringBefore(':', "").lowercase()
+                if (scheme == "http" || scheme == "https" || scheme == "about" || scheme == "blob") {
                     listener.onNewWindowRequested(uri)
                 }
                 return null
@@ -217,12 +222,16 @@ class GeckoViewEngine(
                 session: GeckoSession,
                 request: GeckoSession.NavigationDelegate.LoadRequest,
             ): GeckoResult<AllowOrDeny> {
-                val handled = handleUrl(request.uri)
-                return if (handled) {
-                    GeckoResult.fromValue(AllowOrDeny.DENY)
-                } else {
-                    GeckoResult.fromValue(AllowOrDeny.ALLOW)
+                val scheme = request.uri.trim().substringBefore(':', "").lowercase()
+                val isInternal = scheme in INTERNAL_LOAD_SCHEMES
+                if (!isInternal) {
+                    val canLaunchExternal = !request.isRedirect || request.hasUserGesture
+                    if (canLaunchExternal) {
+                        handleUrl(request.uri)
+                    }
+                    return GeckoResult.fromValue(AllowOrDeny.DENY)
                 }
+                return GeckoResult.fromValue(AllowOrDeny.ALLOW)
             }
         }
 
@@ -254,7 +263,7 @@ class GeckoViewEngine(
 
             override fun onPageStop(session: GeckoSession, success: Boolean) {
                 listener.onLoadStateChanged(LoadState.COMPLETE)
-                mainHandler.postDelayed({
+                samplerHandler.postDelayed({
                     topBarSampler.sample(geckoView, currentUrlString, force = true)
                     sampleBackdrop()
                 }, 200)
@@ -290,7 +299,7 @@ class GeckoViewEngine(
             override fun onFirstContentfulPaint(session: GeckoSession) {
                 topBarSampler.sample(geckoView, currentUrlString)
                 sampleBackdrop()
-                mainHandler.postDelayed({
+                samplerHandler.postDelayed({
                     topBarSampler.sample(geckoView, currentUrlString)
                     sampleBackdrop()
                 }, 250)
@@ -311,18 +320,13 @@ class GeckoViewEngine(
             }
 
             override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
-                val disposition = response.headers["content-disposition"]
-                    ?: response.headers["Content-Disposition"]
-                val contentType = response.headers["content-type"]
-                    ?: response.headers["Content-Type"]
-                val contentLength = (response.headers["content-length"]
-                    ?: response.headers["Content-Length"])?.toLongOrNull() ?: -1L
+                val headerMap = response.headers.entries.associate { (k, v) -> k.lowercase() to v }
+                val disposition = headerMap["content-disposition"]
+                val contentType = headerMap["content-type"]
+                val contentLength = headerMap["content-length"]?.toLongOrNull() ?: -1L
+                runCatching { response.body?.close() }
 
-                mainHandler.post {
-                    listener.onExternalDownloadStarted(response.uri)
-                }
-
-                host.startDownload(
+                val started = host.startDownload(
                     DownloadRequest(
                         url = response.uri,
                         userAgent = null,
@@ -334,8 +338,14 @@ class GeckoViewEngine(
                             disposition,
                             contentType,
                         ),
+                        isPrivate = profile.isIncognito,
                     ),
                 )
+                if (started) {
+                    mainHandler.post {
+                        listener.onExternalDownloadStarted(response.uri)
+                    }
+                }
             }
 
             override fun onContextMenu(
@@ -368,12 +378,18 @@ class GeckoViewEngine(
 
         session.compositorScrollDelegate = object : GeckoSession.CompositorScrollDelegate {
             override fun onScrollChanged(session: GeckoSession, update: GeckoSession.ScrollPositionUpdate) {
-                val scrollY = (update.scrollY * update.zoom).toInt().coerceAtLeast(0)
-                currentScrollYPos = scrollY
-                val canUp = scrollY > 0
-                val canDown = geckoView.canScrollVertically(1)
-                val isUser = update.source == GeckoSession.ScrollPositionUpdate.SOURCE_USER_INTERACTION || userTouchActive
+                pendingScrollUpdate = update
+                if (scrollDispatchScheduled) return
+                scrollDispatchScheduled = true
                 mainHandler.post {
+                    scrollDispatchScheduled = false
+                    val latest = pendingScrollUpdate ?: return@post
+                    pendingScrollUpdate = null
+                    val scrollY = (latest.scrollY * latest.zoom).toInt().coerceAtLeast(0)
+                    currentScrollYPos = scrollY
+                    val canUp = scrollY > 0
+                    val canDown = geckoView.canScrollVertically(1)
+                    val isUser = latest.source == GeckoSession.ScrollPositionUpdate.SOURCE_USER_INTERACTION || userTouchActive
                     listener.onScrollChanged(
                         scrollY = scrollY,
                         canScrollUp = canUp,
@@ -391,7 +407,7 @@ class GeckoViewEngine(
                 permissions: Array<out String>?,
                 callback: GeckoSession.PermissionDelegate.Callback,
             ) {
-                val list = permissions?.toList() ?: return callback.reject()
+                val list = permissions?.toList()?.takeIf { it.isNotEmpty() } ?: return callback.reject()
                 host.requestPermissions(list) { results ->
                     val allGranted = list.all { results[it] == true }
                     if (allGranted) callback.grant() else callback.reject()
@@ -402,7 +418,7 @@ class GeckoViewEngine(
                 session: GeckoSession,
                 perm: GeckoSession.PermissionDelegate.ContentPermission,
             ): GeckoResult<Int> {
-                val hostName = perm.uri.let { runCatching { Uri.parse(it).host }.getOrNull() } ?: perm.uri
+                val hostName = perm.uri.let { runCatching { Uri.parse(it).host }.getOrNull()?.takeIf { h -> h.isNotBlank() } } ?: perm.uri
                 val permCategoryKey = when (perm.permission) {
                     GeckoSession.PermissionDelegate.PERMISSION_GEOLOCATION -> "location"
                     GeckoSession.PermissionDelegate.PERMISSION_DESKTOP_NOTIFICATION -> "notifications"
@@ -414,6 +430,7 @@ class GeckoViewEngine(
                     GeckoSession.PermissionDelegate.PERMISSION_STORAGE_ACCESS -> "storage_access"
                     GeckoSession.PermissionDelegate.PERMISSION_LOCAL_DEVICE_ACCESS,
                     GeckoSession.PermissionDelegate.PERMISSION_LOCAL_NETWORK_ACCESS -> "local_devices"
+                    GeckoSession.PermissionDelegate.PERMISSION_TRACKING -> "tracking"
                     else -> "features"
                 }
                 val permTypeStr = when (perm.permission) {
@@ -427,24 +444,32 @@ class GeckoViewEngine(
                     GeckoSession.PermissionDelegate.PERMISSION_STORAGE_ACCESS -> context.getString(R.string.permission_storage_access)
                     GeckoSession.PermissionDelegate.PERMISSION_LOCAL_DEVICE_ACCESS,
                     GeckoSession.PermissionDelegate.PERMISSION_LOCAL_NETWORK_ACCESS -> context.getString(R.string.permission_local_devices)
+                    GeckoSession.PermissionDelegate.PERMISSION_TRACKING -> "Tracking"
                     else -> context.getString(R.string.permission_features)
                 }
 
                 val settings = settingsStore.state.value
 
-                val autoAccept = settings.autoAcceptAllPermissions ||
-                    settings.autoAcceptPermissions.contains(permCategoryKey) ||
-                    settings.autoAcceptPermissions.contains("features")
-                val alreadyGranted = !profile.isIncognito && sitePermissionStore.hasPermission(hostName, permTypeStr)
+                // Never silently auto-accept permissions in incognito mode, and
+                // never treat "features" as a wildcard bypass for other categories.
+                val autoAccept = !profile.isIncognito && (
+                    settings.autoAcceptAllPermissions ||
+                        settings.autoAcceptPermissions.contains(permCategoryKey)
+                    )
+                val alreadyGranted = !profile.isIncognito && (
+                    sitePermissionStore.hasPermission(perm.uri, permCategoryKey) ||
+                        sitePermissionStore.hasPermission(perm.uri, permTypeStr)
+                    )
 
                 if (autoAccept || alreadyGranted) {
                     if (!profile.isIncognito && autoAccept && !alreadyGranted) {
-                        sitePermissionStore.recordPermission(hostName, permTypeStr)
+                        sitePermissionStore.recordPermission(perm.uri, permCategoryKey)
                     }
                     return GeckoResult.fromValue(GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW)
                 }
 
                 val result = GeckoResult<Int>()
+                val settled = java.util.concurrent.atomic.AtomicBoolean(false)
                 mainHandler.post {
                     listener.onJsDialog(
                         JsDialog(
@@ -455,12 +480,14 @@ class GeckoViewEngine(
                             hasInput = false,
                             withCancel = true,
                             onAccept = {
+                                if (!settled.compareAndSet(false, true)) return@JsDialog
                                 if (!profile.isIncognito) {
-                                    sitePermissionStore.recordPermission(hostName, permTypeStr)
+                                    sitePermissionStore.recordPermission(perm.uri, permCategoryKey)
                                 }
                                 result.complete(GeckoSession.PermissionDelegate.ContentPermission.VALUE_ALLOW)
                             },
                             onDismiss = {
+                                if (!settled.compareAndSet(false, true)) return@JsDialog
                                 result.complete(GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY)
                             },
                         ),
@@ -476,9 +503,15 @@ class GeckoViewEngine(
                 audio: Array<out GeckoSession.PermissionDelegate.MediaSource>?,
                 callback: GeckoSession.PermissionDelegate.MediaCallback,
             ) {
-                val hostName = runCatching { Uri.parse(uri).host }.getOrNull() ?: uri
+                val hostName = runCatching { Uri.parse(uri).host }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri
                 val hasVideo = !video.isNullOrEmpty()
                 val hasAudio = !audio.isNullOrEmpty()
+                val deviceKey = when {
+                    hasVideo && hasAudio -> "camera_microphone"
+                    hasVideo -> "camera"
+                    hasAudio -> "microphone"
+                    else -> "media"
+                }
                 val deviceStr = when {
                     hasVideo && hasAudio -> context.getString(R.string.permission_camera_microphone)
                     hasVideo -> context.getString(R.string.permission_camera)
@@ -488,12 +521,18 @@ class GeckoViewEngine(
 
                 val settings = settingsStore.state.value
 
-                val autoAccept = settings.autoAcceptAllPermissions || settings.autoAcceptPermissions.contains("media")
-                val alreadyGranted = !profile.isIncognito && sitePermissionStore.hasPermission(hostName, deviceStr)
+                // Never auto-accept camera/microphone in incognito mode.
+                val autoAccept = !profile.isIncognito && (
+                    settings.autoAcceptAllPermissions || settings.autoAcceptPermissions.contains("media")
+                    )
+                val alreadyGranted = !profile.isIncognito && (
+                    sitePermissionStore.hasPermission(uri, deviceKey) ||
+                        sitePermissionStore.hasPermission(uri, deviceStr)
+                    )
 
                 if (autoAccept || alreadyGranted) {
                     if (!profile.isIncognito && autoAccept && !alreadyGranted) {
-                        sitePermissionStore.recordPermission(hostName, deviceStr)
+                        sitePermissionStore.recordPermission(uri, deviceKey)
                     }
                     mainHandler.post {
                         callback.grant(video?.firstOrNull(), audio?.firstOrNull())
@@ -501,6 +540,7 @@ class GeckoViewEngine(
                     return
                 }
 
+                val settled = java.util.concurrent.atomic.AtomicBoolean(false)
                 mainHandler.post {
                     listener.onJsDialog(
                         JsDialog(
@@ -511,12 +551,14 @@ class GeckoViewEngine(
                             hasInput = false,
                             withCancel = true,
                             onAccept = {
+                                if (!settled.compareAndSet(false, true)) return@JsDialog
                                 if (!profile.isIncognito) {
-                                    sitePermissionStore.recordPermission(hostName, deviceStr)
+                                    sitePermissionStore.recordPermission(uri, deviceKey)
                                 }
                                 callback.grant(video?.firstOrNull(), audio?.firstOrNull())
                             },
                             onDismiss = {
+                                if (!settled.compareAndSet(false, true)) return@JsDialog
                                 callback.reject()
                             },
                         ),
@@ -531,14 +573,15 @@ class GeckoViewEngine(
                 prompt: GeckoSession.PromptDelegate.AlertPrompt,
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
                 val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                val settled = java.util.concurrent.atomic.AtomicBoolean(false)
                 listener.onJsDialog(
                     JsDialog(
                         message = prompt.message.orEmpty(),
                         defaultValue = null,
                         hasInput = false,
                         withCancel = false,
-                        onAccept = { result.complete(prompt.dismiss()) },
-                        onDismiss = { result.complete(prompt.dismiss()) },
+                        onAccept = { if (settled.compareAndSet(false, true)) result.complete(prompt.dismiss()) },
+                        onDismiss = { if (settled.compareAndSet(false, true)) result.complete(prompt.dismiss()) },
                     ),
                 )
                 return result
@@ -549,14 +592,19 @@ class GeckoViewEngine(
                 prompt: GeckoSession.PromptDelegate.ButtonPrompt,
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
                 val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                val settled = java.util.concurrent.atomic.AtomicBoolean(false)
                 listener.onJsDialog(
                     JsDialog(
                         message = prompt.message.orEmpty(),
                         defaultValue = null,
                         hasInput = false,
                         withCancel = true,
-                        onAccept = { result.complete(prompt.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.POSITIVE)) },
-                        onDismiss = { result.complete(prompt.dismiss()) },
+                        onAccept = {
+                            if (settled.compareAndSet(false, true)) {
+                                result.complete(prompt.confirm(GeckoSession.PromptDelegate.ButtonPrompt.Type.POSITIVE))
+                            }
+                        },
+                        onDismiss = { if (settled.compareAndSet(false, true)) result.complete(prompt.dismiss()) },
                     ),
                 )
                 return result
@@ -567,14 +615,17 @@ class GeckoViewEngine(
                 prompt: GeckoSession.PromptDelegate.TextPrompt,
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
                 val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                val settled = java.util.concurrent.atomic.AtomicBoolean(false)
                 listener.onJsDialog(
                     JsDialog(
                         message = prompt.message.orEmpty(),
                         defaultValue = prompt.defaultValue,
                         hasInput = true,
                         withCancel = true,
-                        onAccept = { input -> result.complete(prompt.confirm(input.orEmpty())) },
-                        onDismiss = { result.complete(prompt.dismiss()) },
+                        onAccept = { input ->
+                            if (settled.compareAndSet(false, true)) result.complete(prompt.confirm(input.orEmpty()))
+                        },
+                        onDismiss = { if (settled.compareAndSet(false, true)) result.complete(prompt.dismiss()) },
                     ),
                 )
                 return result
@@ -585,6 +636,7 @@ class GeckoViewEngine(
                 prompt: GeckoSession.PromptDelegate.FilePrompt,
             ): GeckoResult<GeckoSession.PromptDelegate.PromptResponse> {
                 val result = GeckoResult<GeckoSession.PromptDelegate.PromptResponse>()
+                val settled = java.util.concurrent.atomic.AtomicBoolean(false)
                 val multiple = prompt.type == GeckoSession.PromptDelegate.FilePrompt.Type.MULTIPLE
                 val isCapture = prompt.capture != GeckoSession.PromptDelegate.FilePrompt.Capture.NONE
                 val request = FileRequest(
@@ -593,15 +645,17 @@ class GeckoViewEngine(
                     isCapture = isCapture,
                 )
                 val handled = host.requestFile(request) { uris ->
-                    if (uris.isNullOrEmpty()) {
-                        result.complete(prompt.dismiss())
-                    } else if (multiple) {
-                        result.complete(prompt.confirm(context, uris.toTypedArray()))
-                    } else {
-                        result.complete(prompt.confirm(context, uris.first()))
-                    }
+                    if (!settled.compareAndSet(false, true)) return@requestFile
+                    val response = runCatching {
+                        when {
+                            uris.isNullOrEmpty() -> prompt.dismiss()
+                            multiple -> prompt.confirm(context, uris.toTypedArray())
+                            else -> prompt.confirm(context, uris.first())
+                        }
+                    }.getOrElse { prompt.dismiss() }
+                    result.complete(response)
                 }
-                if (!handled) {
+                if (!handled && settled.compareAndSet(false, true)) {
                     result.complete(prompt.dismiss())
                 }
                 return result
@@ -654,21 +708,31 @@ class GeckoViewEngine(
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
-        geckoView.setAutofillEnabled(true)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            geckoView.importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_YES
+        val allowAutofill = !profile.isIncognito
+        geckoView.setAutofillEnabled(allowAutofill)
+        geckoView.importantForAutofill = if (allowAutofill) {
+            android.view.View.IMPORTANT_FOR_AUTOFILL_YES
+        } else {
+            android.view.View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         }
-        geckoView.setSession(session)
-        if (active && session.isOpen) {
-            runtime.webExtensionController.setTabActive(session, true)
+        if (session.isOpen) {
+            geckoView.setSession(session)
+            if (active) {
+                runtime.webExtensionController.setTabActive(session, true)
+            }
         }
-        mainHandler.postDelayed({
+        samplerHandler.postDelayed({
             topBarSampler.sample(geckoView, currentUrlString)
             sampleBackdrop()
         }, 200)
     }
 
     override fun detach() {
+        // Cancel only delayed sampling runnables — never wipe in-flight permission/popup/dialog posts.
+        samplerHandler.removeCallbacksAndMessages(null)
+        if (session.isOpen) {
+            runtime.webExtensionController.setTabActive(session, false)
+        }
         (geckoView.parent as? ViewGroup)?.removeView(geckoView)
         geckoView.releaseSession()
         container?.onUserTouchChanged = null
@@ -677,20 +741,20 @@ class GeckoViewEngine(
     }
 
     override fun loadUrl(url: String) {
+        if (!session.isOpen) return
         if (handleUrl(url)) return
         session.loadUri(url)
     }
 
     override fun loadData(html: String, baseUrl: String?) {
-        val loader = GeckoSession.Loader()
-            .data(html, "text/html")
-        if (!baseUrl.isNullOrBlank()) {
-            loader.additionalHeaders(mapOf("Base-URL" to baseUrl))
-        }
+        if (!session.isOpen) return
+        val loader = GeckoSession.Loader().data(html.toByteArray(Charsets.UTF_8), "text/html")
         session.load(loader)
     }
 
-    override fun reload() = session.reload()
+    override fun reload() {
+        if (session.isOpen) session.reload()
+    }
 
     /**
      * Reload, ignoring the cache.
@@ -729,20 +793,28 @@ class GeckoViewEngine(
             )
     }
 
-    override fun stop() = session.stop()
+    override fun stop() {
+        if (session.isOpen) session.stop()
+    }
 
-    override fun canGoBack(): Boolean = currentCanGoBack || navigationDepth > 0
+    override fun canGoBack(): Boolean = currentCanGoBack
 
     override fun canGoForward(): Boolean = currentCanGoForward
 
     override fun goBack() {
-        navigationDepth = (navigationDepth - 1).coerceAtLeast(0)
-        session.goBack()
+        if (session.isOpen && currentCanGoBack) {
+            session.goBack()
+        }
     }
 
-    override fun goForward() = session.goForward()
+    override fun goForward() {
+        if (session.isOpen && currentCanGoForward) {
+            session.goForward()
+        }
+    }
 
     override fun scrollTo(y: Int) {
+        if (!session.isOpen) return
         if (y <= 0) {
             session.panZoomController.scrollToTop()
         } else {
@@ -763,8 +835,20 @@ class GeckoViewEngine(
     }
 
     override fun restoreState(state: Bundle): Boolean {
-        val sessionState = state.getParcelable<GeckoSession.SessionState>(KEY_SESSION_STATE)
-            ?: return false
+        if (!session.isOpen) return false
+        val sessionState = runCatching {
+            androidx.core.os.BundleCompat.getParcelable(
+                state,
+                KEY_SESSION_STATE,
+                GeckoSession.SessionState::class.java,
+            )
+        }.getOrNull() ?: return false
+        navigationDepth = 0
+        currentUrlString = null
+        currentTitleString = null
+        currentScrollYPos = 0
+        topBarSampler.reset()
+        chromeBackdropSampler.reset()
         session.restoreState(sessionState)
         lastSessionState = sessionState
         return true
@@ -781,7 +865,10 @@ class GeckoViewEngine(
     override fun clearBrowsingData(clearCookies: Boolean, clearCache: Boolean) {
         var flags = 0L
         if (clearCookies) {
-            flags = flags or StorageController.ClearFlags.COOKIES or StorageController.ClearFlags.DOM_STORAGES
+            flags = flags or
+                StorageController.ClearFlags.COOKIES or
+                StorageController.ClearFlags.DOM_STORAGES or
+                StorageController.ClearFlags.AUTH_SESSIONS
         }
         if (clearCache) {
             flags = flags or StorageController.ClearFlags.ALL_CACHES
@@ -803,17 +890,25 @@ class GeckoViewEngine(
     override fun setActive(active: Boolean) {
         if (this.active == active) return
         this.active = active
-        session.setActive(active)
         if (session.isOpen) {
+            session.setActive(active)
             runtime.webExtensionController.setTabActive(session, active)
         }
     }
 
     override fun destroy() {
         active = false
+        samplerHandler.removeCallbacksAndMessages(null)
+        topBarSampler.reset()
+        chromeBackdropSampler.destroy()
+        extensionActions.clear()
+        container?.onUserTouchChanged = null
+        container = null
         (geckoView.parent as? ViewGroup)?.removeView(geckoView)
         geckoView.releaseSession()
-        session.close()
+        if (session.isOpen) {
+            session.close()
+        }
     }
 
     override fun setPageBackgroundColor(color: Int) {
@@ -822,31 +917,39 @@ class GeckoViewEngine(
     }
 
     override fun exitFullScreen() {
-        session.exitFullScreen()
+        if (session.isOpen) session.exitFullScreen()
     }
 
     override fun findInPage(query: String, forward: Boolean) {
+        if (!session.isOpen) return
         if (query.isBlank()) {
             clearFindInPage()
             return
         }
+        val reqGen = ++findGeneration
         session.finder.displayFlags = GeckoSession.FINDER_DISPLAY_HIGHLIGHT_ALL
         val flags = if (forward) GeckoSession.FINDER_FIND_FORWARD else GeckoSession.FINDER_FIND_BACKWARDS
         session.finder.find(query, flags).then(
             { result ->
-                if (result != null) {
+                if (reqGen == findGeneration && result != null) {
                     mainHandler.post {
-                        listener.onFindResult(
-                            activeMatch = if (result.found) result.current else 0,
-                            totalMatches = if (result.found) result.total else 0,
-                        )
+                        if (reqGen == findGeneration) {
+                            listener.onFindResult(
+                                activeMatch = if (result.found) result.current else 0,
+                                totalMatches = if (result.found) result.total else 0,
+                            )
+                        }
                     }
                 }
                 GeckoResult.fromValue(null)
             },
             { _ ->
-                mainHandler.post {
-                    listener.onFindResult(activeMatch = 0, totalMatches = 0)
+                if (reqGen == findGeneration) {
+                    mainHandler.post {
+                        if (reqGen == findGeneration) {
+                            listener.onFindResult(activeMatch = 0, totalMatches = 0)
+                        }
+                    }
                 }
                 GeckoResult.fromValue(null)
             },
@@ -854,29 +957,27 @@ class GeckoViewEngine(
     }
 
     override fun clearFindInPage() {
-        session.finder.clear()
+        findGeneration++
+        if (session.isOpen) session.finder.clear()
         mainHandler.post {
             listener.onFindResult(activeMatch = 0, totalMatches = 0)
         }
     }
 
     override fun triggerExtensionAction(extensionId: String) {
-        if (session.isOpen) {
+        if (!session.isOpen) return
+        if (active) {
             runtime.webExtensionController.setTabActive(session, true)
         }
         val action = extensionActions[extensionId]
         if (action != null) {
-            android.util.Log.i("ClearBrowser", "triggerExtensionAction: clicking action for $extensionId")
             action.click()
         } else {
-            android.util.Log.i("ClearBrowser", "triggerExtensionAction: action null for $extensionId, fallback")
-            val ext = ClearGeckoRuntime.getExtension(extensionId)
-            if (ext != null) {
-                val delegate = createActionDelegate(ext)
-                ext.setActionDelegate(delegate)
-                session.webExtensionController.setActionDelegate(ext, delegate)
-            }
-            val baseUrl = ext?.metaData?.baseUrl ?: return
+            val ext = ClearGeckoRuntime.getExtension(extensionId) ?: return
+            val delegate = createActionDelegate(ext)
+            session.webExtensionController.setActionDelegate(ext, delegate)
+            @Suppress("UNNECESSARY_SAFE_CALL")
+            val baseUrl = ext.metaData.baseUrl?.takeIf { it.isNotBlank() } ?: return
             val popupUrl = if (extensionId == ClearGeckoRuntime.UBLOCK_ID) {
                 if (baseUrl.endsWith("/")) "${baseUrl}popup-fenix.html" else "$baseUrl/popup-fenix.html"
             } else {
@@ -936,5 +1037,8 @@ class GeckoViewEngine(
 
     companion object {
         private const val KEY_SESSION_STATE = "dev.clearbrowser.gecko.session_state"
+        private val INTERNAL_LOAD_SCHEMES = setOf(
+            "http", "https", "about", "data", "file", "javascript", "resource", "blob", "moz-extension",
+        )
     }
 }

@@ -45,13 +45,15 @@ class ChromeReservations {
      * whole point: only the latest geometry is live.
      */
     fun update(owner: String, left: Float, top: Float, right: Float, bottom: Float) {
-        // A degenerate rect covers nothing and would otherwise deny a touch on a
-        // zero-area line, which is exactly the sort of invisible bug this class
-        // exists to prevent.
-        if (right <= left || bottom <= top) {
+        // Reject NaN/Infinity as well as zero/negative area rects.
+        val finite = left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite()
+        if (!finite || right <= left || bottom <= top) {
             entries.remove(owner)
             return
         }
+        // Re-insert so updated owners move to the most-recently-updated tail,
+        // preventing frequently updated chrome bars from being evicted first.
+        entries.remove(owner)
         entries[owner] = Box(left, top, right, bottom)
         while (entries.size > capacity) {
             val oldest = entries.keys.firstOrNull() ?: break

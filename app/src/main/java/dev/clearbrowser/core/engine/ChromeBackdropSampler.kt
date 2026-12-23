@@ -3,35 +3,66 @@ package dev.clearbrowser.core.engine
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.PixelCopy
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import java.lang.ref.WeakReference
+
+internal fun findVisibleSurfaceView(view: View): SurfaceView? {
+    if (view is SurfaceView && view.visibility == View.VISIBLE && view.holder.surface?.isValid == true) {
+        return view
+    }
+    if (view is ViewGroup) {
+        for (i in 0 until view.childCount) {
+            val found = findVisibleSurfaceView(view.getChildAt(i))
+            if (found != null) return found
+        }
+    }
+    return null
+}
+
+internal object SamplerWorker {
+    private val thread = HandlerThread("ClearBrowser-Sampler").apply {
+        isDaemon = true
+        start()
+    }
+    val handler = Handler(thread.looper)
+}
 
 /**
- * High-performance, low-overhead backdrop sampler for frosted glass chrome.
+ * Low-overhead backdrop sampler for frosted glass chrome.
  *
  * Captures a 96x20 sample of the bottom page region directly from [SurfaceView]
- * via [PixelCopy], applies a 3-pass separable box blur, and blends with a temporal
- * Exponential Moving Average (EMA) buffer to eliminate frame-to-frame stepping and
- * flicker during slow scrolling. Delivers an [ImageBitmap] to be drawn behind the
- * chrome surface with GPU hardware bilinear interpolation.
- *
- * Uses persistent arrays with zero GC allocations and pacing during scrolling to
- * maintain rock-solid 120Hz frame rates with liquid-smooth optical wash.
+ * via [PixelCopy], runs a 3-pass sliding-window separable box blur with temporal
+ * EMA blending on a dedicated background [HandlerThread], and posts the resulting
+ * [ImageBitmap] back to the main thread.
  */
 class ChromeBackdropSampler(
     private val onBackdropSampled: (ImageBitmap) -> Unit,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val workerHandler = SamplerWorker.handler
+
+    @Volatile
     private var isSampling = false
+
+    @Volatile
+    private var destroyed = false
+
+    @Volatile
+    private var generation = 0L
+
     private var lastSampleTime = 0L
     private var hasPendingSample = false
-    private var lastRootView: View? = null
+    private var lastRootView: WeakReference<View>? = null
+    @Volatile
     private var hasHistory = false
     private val minSampleIntervalMs = 28L // ~35fps pacing during active scroll
 
@@ -44,19 +75,32 @@ class ChromeBackdropSampler(
     private val buf2 = IntArray(sampleWidth * sampleHeight)
     private val temporalBuf = IntArray(sampleWidth * sampleHeight)
 
-    private var cachedSurfaceView: java.lang.ref.WeakReference<SurfaceView>? = null
+    private var cachedSurfaceView: WeakReference<SurfaceView>? = null
 
     fun reset() {
-        isSampling = false
+        generation++
         hasHistory = false
         hasPendingSample = false
         lastSampleTime = 0L
         cachedSurfaceView = null
+        lastRootView = null
+        mainHandler.removeCallbacksAndMessages(null)
+    }
+
+    fun destroy() {
+        destroyed = true
+        reset()
+        workerHandler.post {
+            if (!isSampling) {
+                runCatching { sampleBmp.recycle() }
+                runCatching { blurredBmp.recycle() }
+            }
+        }
     }
 
     fun sample(root: View?, force: Boolean = false) {
-        if (root == null) return
-        lastRootView = root
+        if (destroyed || root == null) return
+        lastRootView = WeakReference(root)
 
         val now = SystemClock.uptimeMillis()
         val elapsed = now - lastSampleTime
@@ -65,19 +109,33 @@ class ChromeBackdropSampler(
                 hasPendingSample = true
                 mainHandler.postDelayed({
                     hasPendingSample = false
-                    sample(lastRootView, force = true)
+                    sample(lastRootView?.get(), force = true)
                 }, minSampleIntervalMs - elapsed)
             }
             return
         }
 
-        if (isSampling) return
+        if (isSampling) {
+            // Queue one trailing sample so the final resting scroll frame isn't dropped.
+            if (force && !hasPendingSample) {
+                hasPendingSample = true
+                mainHandler.postDelayed({
+                    hasPendingSample = false
+                    sample(lastRootView?.get(), force = true)
+                }, minSampleIntervalMs)
+            }
+            return
+        }
 
         val cached = cachedSurfaceView?.get()
-        val surfaceView = if (cached != null && cached.isAttachedToWindow) {
+        val surfaceView = if (cached != null &&
+            cached.isAttachedToWindow &&
+            cached.visibility == View.VISIBLE &&
+            cached.holder.surface?.isValid == true
+        ) {
             cached
         } else {
-            findSurfaceView(root)?.also { cachedSurfaceView = java.lang.ref.WeakReference(it) } ?: return
+            findVisibleSurfaceView(root)?.also { cachedSurfaceView = WeakReference(it) } ?: return
         }
         val surface = surfaceView.holder.surface
         if (surface == null || !surface.isValid) return
@@ -91,6 +149,7 @@ class ChromeBackdropSampler(
         val barHeightPx = (56 * density).toInt()
         if (width <= marginPx * 2 || height <= barHeightPx) return
 
+        val reqGen = generation
         isSampling = true
         lastSampleTime = now
 
@@ -101,47 +160,52 @@ class ChromeBackdropSampler(
         val srcRect = Rect(left, top, right, bottom)
 
         try {
+            if (sampleBmp.isRecycled) {
+                isSampling = false
+                return
+            }
             PixelCopy.request(
                 surfaceView,
                 srcRect,
                 sampleBmp,
                 { result ->
-                    isSampling = false
-                    if (result == PixelCopy.SUCCESS) {
-                        applyWideSpreadBlur(sampleBmp, blurredBmp)
-                        val out = Bitmap.createBitmap(blurredBmp)
-                        onBackdropSampled(out.asImageBitmap())
+                    try {
+                        if (destroyed || reqGen != generation) return@request
+                        if (result == PixelCopy.SUCCESS && !sampleBmp.isRecycled && !blurredBmp.isRecycled) {
+                            applyWideSpreadBlur(sampleBmp, blurredBmp, reqGen)
+                            if (destroyed || reqGen != generation) return@request
+                            val out = Bitmap.createBitmap(blurredBmp)
+                            val imageBitmap = out.asImageBitmap()
+                            mainHandler.post {
+                                if (!destroyed && reqGen == generation) {
+                                    onBackdropSampled(imageBitmap)
+                                } else {
+                                    out.recycle()
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Backdrop blur failed", e)
+                    } finally {
+                        isSampling = false
+                        if (destroyed) {
+                            runCatching { sampleBmp.recycle() }
+                            runCatching { blurredBmp.recycle() }
+                        }
                     }
                 },
-                mainHandler,
+                workerHandler,
             )
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
             isSampling = false
+            Log.w(TAG, "PixelCopy request failed", e)
         }
-    }
-
-    private fun findSurfaceView(view: View): SurfaceView? {
-        if (view is SurfaceView) return view
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) {
-                val found = findSurfaceView(view.getChildAt(i))
-                if (found != null) return found
-            }
-        }
-        return null
     }
 
     /**
-     * 3-pass separable box blur with temporal EMA blending.
-     *
-     * With horizontal radius 7 and vertical radius 4 across 3 passes, the blur kernel
-     * expands across 45%+ of the width and 100% of the bar's height.
-     *
-     * Blending each frame with the temporal history buffer via exponential moving average
-     * eliminates discrete row-stepping artifacts and luminance flicker during slow scrolling,
-     * maintaining smooth liquid glass diffusion at zero GC allocation overhead.
+     * 3-pass separable sliding-window box blur (O(w*h)) with temporal EMA blending.
      */
-    private fun applyWideSpreadBlur(src: Bitmap, dst: Bitmap) {
+    private fun applyWideSpreadBlur(src: Bitmap, dst: Bitmap, reqGen: Long) {
         src.getPixels(buf1, 0, sampleWidth, 0, 0, sampleWidth, sampleHeight)
         val w = sampleWidth
         val h = sampleHeight
@@ -149,69 +213,98 @@ class ChromeBackdropSampler(
         val ry = 4
 
         repeat(3) {
-            // Horizontal pass: buf1 -> buf2
+            // Horizontal sliding window: buf1 -> buf2
             for (y in 0 until h) {
                 val rowOffset = y * w
+                var sumR = 0
+                var sumG = 0
+                var sumB = 0
+                var count = 0
+                for (kx in 0..rx.coerceAtMost(w - 1)) {
+                    val p = buf1[rowOffset + kx]
+                    sumR += (p shr 16) and 0xFF
+                    sumG += (p shr 8) and 0xFF
+                    sumB += p and 0xFF
+                    count++
+                }
                 for (x in 0 until w) {
-                    var r = 0; var g = 0; var b = 0
-                    val startX = (x - rx).coerceAtLeast(0)
-                    val endX = (x + rx).coerceAtMost(w - 1)
-                    val count = endX - startX + 1
-                    for (k in startX..endX) {
-                        val p = buf1[rowOffset + k]
-                        r += (p shr 16) and 0xFF
-                        g += (p shr 8) and 0xFF
-                        b += p and 0xFF
+                    buf2[rowOffset + x] =
+                        (0xFF shl 24) or ((sumR / count) shl 16) or ((sumG / count) shl 8) or (sumB / count)
+                    val addX = x + rx + 1
+                    if (addX < w) {
+                        val p = buf1[rowOffset + addX]
+                        sumR += (p shr 16) and 0xFF
+                        sumG += (p shr 8) and 0xFF
+                        sumB += p and 0xFF
+                        count++
                     }
-                    buf2[rowOffset + x] = (0xFF shl 24) or ((r / count) shl 16) or ((g / count) shl 8) or (b / count)
+                    val remX = x - rx
+                    if (remX >= 0) {
+                        val p = buf1[rowOffset + remX]
+                        sumR -= (p shr 16) and 0xFF
+                        sumG -= (p shr 8) and 0xFF
+                        sumB -= p and 0xFF
+                        count--
+                    }
                 }
             }
 
-            // Vertical pass: buf2 -> buf1
+            // Vertical sliding window: buf2 -> buf1
             for (x in 0 until w) {
+                var sumR = 0
+                var sumG = 0
+                var sumB = 0
+                var count = 0
+                for (ky in 0..ry.coerceAtMost(h - 1)) {
+                    val p = buf2[ky * w + x]
+                    sumR += (p shr 16) and 0xFF
+                    sumG += (p shr 8) and 0xFF
+                    sumB += p and 0xFF
+                    count++
+                }
                 for (y in 0 until h) {
-                    var r = 0; var g = 0; var b = 0
-                    val startY = (y - ry).coerceAtLeast(0)
-                    val endY = (y + ry).coerceAtMost(h - 1)
-                    val count = endY - startY + 1
-                    for (k in startY..endY) {
-                        val p = buf2[k * w + x]
-                        r += (p shr 16) and 0xFF
-                        g += (p shr 8) and 0xFF
-                        b += p and 0xFF
+                    buf1[y * w + x] =
+                        (0xFF shl 24) or ((sumR / count) shl 16) or ((sumG / count) shl 8) or (sumB / count)
+                    val addY = y + ry + 1
+                    if (addY < h) {
+                        val p = buf2[addY * w + x]
+                        sumR += (p shr 16) and 0xFF
+                        sumG += (p shr 8) and 0xFF
+                        sumB += p and 0xFF
+                        count++
                     }
-                    buf1[y * w + x] = (0xFF shl 24) or ((r / count) shl 16) or ((g / count) shl 8) or (b / count)
+                    val remY = y - ry
+                    if (remY >= 0) {
+                        val p = buf2[remY * w + x]
+                        sumR -= (p shr 16) and 0xFF
+                        sumG -= (p shr 8) and 0xFF
+                        sumB -= p and 0xFF
+                        count--
+                    }
                 }
             }
         }
 
         val total = w * h
+        if (destroyed || reqGen != generation) return
         if (!hasHistory) {
             System.arraycopy(buf1, 0, temporalBuf, 0, total)
             hasHistory = true
         } else {
-            // Temporal exponential moving average: 30% new sample, 70% history
-            // Smooths out texel stepping during slow scrolling without latency
             for (i in 0 until total) {
                 val prev = temporalBuf[i]
                 val curr = buf1[i]
-
-                val pr = (prev shr 16) and 0xFF
-                val pg = (prev shr 8) and 0xFF
-                val pb = prev and 0xFF
-
-                val cr = (curr shr 16) and 0xFF
-                val cg = (curr shr 8) and 0xFF
-                val cb = curr and 0xFF
-
-                val r = (pr * 70 + cr * 30) / 100
-                val g = (pg * 70 + cg * 30) / 100
-                val b = (pb * 70 + cb * 30) / 100
-
+                val r = (((prev shr 16) and 0xFF) * 70 + ((curr shr 16) and 0xFF) * 30) / 100
+                val g = (((prev shr 8) and 0xFF) * 70 + ((curr shr 8) and 0xFF) * 30) / 100
+                val b = ((prev and 0xFF) * 70 + (curr and 0xFF) * 30) / 100
                 temporalBuf[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
 
         dst.setPixels(temporalBuf, 0, sampleWidth, 0, 0, sampleWidth, sampleHeight)
+    }
+
+    companion object {
+        private const val TAG = "ChromeBackdropSampler"
     }
 }

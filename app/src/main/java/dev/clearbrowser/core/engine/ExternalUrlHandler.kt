@@ -2,6 +2,7 @@ package dev.clearbrowser.core.engine
 
 import android.content.Intent
 import android.net.Uri
+import java.net.URLEncoder
 
 sealed interface ExternalUrlAction {
     /** The URL is an internal browser URL (http, https, about, etc.) and should be handled by the engine. */
@@ -22,31 +23,58 @@ object ExternalUrlHandler {
         "http", "https", "about", "data", "file", "javascript", "resource", "blob", "moz-extension"
     )
 
+    private val BLOCKED_EXTERNAL_DATA_SCHEMES = setOf(
+        "file", "content", "javascript", "resource", "data", "intent", "blob", "about", "moz-extension"
+    )
+
+    private const val UNSAFE_INTENT_FLAGS =
+        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION or
+            Intent.FLAG_ACTIVITY_CLEAR_TASK
+
     fun handle(
         url: String,
         canResolve: (Intent) -> Boolean,
     ): ExternalUrlAction {
-        if (url.isBlank()) return ExternalUrlAction.PassToBrowser
-        val scheme = url.substringBefore(':', "").lowercase()
+        val trimmedUrl = url.trim()
+        if (trimmedUrl.isBlank()) return ExternalUrlAction.PassToBrowser
+        val scheme = trimmedUrl.substringBefore(':', "").lowercase()
 
         if (scheme in INTERNAL_SCHEMES) {
             return ExternalUrlAction.PassToBrowser
         }
 
+        // Never launch external activities for content:// URIs from web content.
+        if (scheme == "content") {
+            return ExternalUrlAction.HandledNone
+        }
+
         if (scheme == "intent") {
+            // Check raw declared scheme up front (works both on device and when Intent.parseUri is stubbed).
+            val parsedExtras = parseIntentUri(trimmedUrl)
+            if (parsedExtras.schemeBlocked) {
+                return ExternalUrlAction.HandledNone
+            }
+
             var intent: Intent? = try {
-                Intent.parseUri(url, Intent.URI_INTENT_SCHEME)?.apply {
+                Intent.parseUri(trimmedUrl, Intent.URI_INTENT_SCHEME)?.apply {
                     addCategory(Intent.CATEGORY_BROWSABLE)
                     component = null
                     selector = null
+                    flags = flags and UNSAFE_INTENT_FLAGS.inv()
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val dataScheme = data?.scheme?.lowercase()
+                    if (dataScheme != null && dataScheme in BLOCKED_EXTERNAL_DATA_SCHEMES) {
+                        return ExternalUrlAction.HandledNone
+                    }
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 null
             }
 
             // Fallback parser if running in tests or if Intent.parseUri is unmocked
-            val parsedExtras = parseIntentUri(url)
             val fallbackUrl = intent?.getStringExtra("browser_fallback_url")
                 ?: parsedExtras.fallbackUrl
             val packageName = intent?.`package`
@@ -54,35 +82,39 @@ object ExternalUrlHandler {
 
             if (intent == null) {
                 val dataUri = parsedExtras.dataUri
+                val dataScheme = dataUri?.substringBefore(':', "")?.lowercase()
+                if (dataScheme != null && dataScheme in BLOCKED_EXTERNAL_DATA_SCHEMES) {
+                    return ExternalUrlAction.HandledNone
+                }
                 intent = if (!dataUri.isNullOrBlank()) {
-                    Intent(Intent.ACTION_VIEW, Uri.parse(dataUri))
-                } else {
-                    Intent(Intent.ACTION_VIEW)
-                }.apply {
-                    addCategory(Intent.CATEGORY_BROWSABLE)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    if (!packageName.isNullOrBlank()) {
-                        setPackage(packageName)
+                    Intent(Intent.ACTION_VIEW, Uri.parse(dataUri)).apply {
+                        addCategory(Intent.CATEGORY_BROWSABLE)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (!packageName.isNullOrBlank()) setPackage(packageName)
                     }
+                } else {
+                    null
                 }
             }
 
-            if (canResolve(intent)) {
+            if (intent != null && canResolve(intent)) {
                 return ExternalUrlAction.LaunchIntent(intent)
             }
 
-            if (!fallbackUrl.isNullOrBlank() && (fallbackUrl.startsWith("http://") || fallbackUrl.startsWith("https://"))) {
+            if (!fallbackUrl.isNullOrBlank() && isHttpOrHttps(fallbackUrl)) {
                 return ExternalUrlAction.LoadFallback(fallbackUrl)
             }
 
             if (!packageName.isNullOrBlank()) {
-                val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$packageName")).apply {
+                val encodedPkg = encodeParam(packageName)
+                val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$encodedPkg")).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 return if (canResolve(marketIntent)) {
                     ExternalUrlAction.LaunchIntent(marketIntent)
                 } else {
-                    ExternalUrlAction.LoadFallback("https://play.google.com/store/apps/details?id=$packageName")
+                    ExternalUrlAction.LoadFallback("https://play.google.com/store/apps/details?id=$encodedPkg")
                 }
             }
 
@@ -91,39 +123,52 @@ object ExternalUrlHandler {
 
         // Standard external schemes: mailto, tel, sms, market, geo, maps, etc.
         return try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmedUrl)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (canResolve(intent)) {
                 ExternalUrlAction.LaunchIntent(intent)
             } else if (scheme == "market") {
-                val pkg = runCatching { Uri.parse(url).getQueryParameter("id") }.getOrNull()
-                    ?: url.substringAfter("id=", "").substringBefore('&').takeIf { it.isNotBlank() }
+                val pkg = runCatching { Uri.parse(trimmedUrl).getQueryParameter("id") }.getOrNull()
+                    ?: MARKET_ID_REGEX.find(trimmedUrl)?.groupValues?.get(1)
                 if (!pkg.isNullOrBlank()) {
-                    ExternalUrlAction.LoadFallback("https://play.google.com/store/apps/details?id=$pkg")
+                    ExternalUrlAction.LoadFallback("https://play.google.com/store/apps/details?id=${encodeParam(pkg)}")
                 } else {
                     ExternalUrlAction.HandledNone
                 }
             } else {
                 ExternalUrlAction.HandledNone
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             ExternalUrlAction.HandledNone
         }
     }
+
+    private fun isHttpOrHttps(url: String): Boolean {
+        val trimmed = url.trim()
+        return trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+    }
+
+    private fun encodeParam(value: String): String =
+        runCatching { URLEncoder.encode(value, "UTF-8") }.getOrDefault(value)
 
     data class ParsedIntentData(
         val packageName: String? = null,
         val fallbackUrl: String? = null,
         val dataUri: String? = null,
+        val schemeBlocked: Boolean = false,
     )
+
+    private val MARKET_ID_REGEX = Regex("[?&]id=([^&#]+)")
 
     fun parseIntentUri(url: String): ParsedIntentData {
         var packageName: String? = null
         var fallbackUrl: String? = null
         var scheme: String? = null
 
-        val fragmentIndex = url.indexOf("#Intent;")
+        val fragmentIndex = url.lastIndexOf("#Intent;")
         val rawUriPart = if (fragmentIndex != -1) url.substring(0, fragmentIndex) else url
         val intentParams = if (fragmentIndex != -1) url.substring(fragmentIndex + "#Intent;".length) else ""
 
@@ -133,30 +178,36 @@ object ExternalUrlHandler {
                 trimmed.startsWith("package=") -> packageName = trimmed.substringAfter("package=")
                 trimmed.startsWith("scheme=") -> scheme = trimmed.substringAfter("scheme=")
                 trimmed.startsWith("S.browser_fallback_url=") -> {
-                    val raw = trimmed.substringAfter("S.browser_fallback_url=")
+                    val raw = trimmed.substringAfter("S.browser_fallback_url=").replace("+", "%2B")
                     fallbackUrl = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
                 }
                 trimmed.startsWith("browser_fallback_url=") -> {
-                    val raw = trimmed.substringAfter("browser_fallback_url=")
+                    val raw = trimmed.substringAfter("browser_fallback_url=").replace("+", "%2B")
                     fallbackUrl = runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
                 }
             }
         }
 
-        val dataUri = if (rawUriPart.startsWith("intent://")) {
-            val afterIntent = rawUriPart.removePrefix("intent://")
-            val effectiveScheme = scheme ?: "https"
-            "$effectiveScheme://$afterIntent"
-        } else if (rawUriPart.startsWith("intent:")) {
-            val afterIntent = rawUriPart.removePrefix("intent:")
-            val effectiveScheme = scheme ?: ""
-            if (effectiveScheme.isNotBlank()) "$effectiveScheme:$afterIntent" else null
+        val schemeLower = scheme?.lowercase()
+        val schemeBlocked = schemeLower != null && schemeLower in BLOCKED_EXTERNAL_DATA_SCHEMES
+
+        val rawDataUri = if (rawUriPart.startsWith("intent://", ignoreCase = true)) {
+            val afterIntent = rawUriPart.substring("intent://".length)
+            val effectiveScheme = schemeLower ?: "https"
+            if (effectiveScheme in BLOCKED_EXTERNAL_DATA_SCHEMES) null else "$effectiveScheme://$afterIntent"
+        } else if (rawUriPart.startsWith("intent:", ignoreCase = true)) {
+            val afterIntent = rawUriPart.substring("intent:".length)
+            val effectiveScheme = schemeLower ?: ""
+            if (effectiveScheme.isNotBlank() && effectiveScheme !in BLOCKED_EXTERNAL_DATA_SCHEMES) {
+                "$effectiveScheme:$afterIntent"
+            } else null
         } else null
 
         return ParsedIntentData(
             packageName = packageName,
             fallbackUrl = fallbackUrl,
-            dataUri = dataUri,
+            dataUri = rawDataUri,
+            schemeBlocked = schemeBlocked,
         )
     }
 }

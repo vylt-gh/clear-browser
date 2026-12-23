@@ -53,7 +53,8 @@ class BookmarkList(initial: List<Bookmark> = emptyList()) {
     }
 
     fun remove(url: String) {
-        items.removeAll { it.url == url }
+        val normalized = normalizeWebUrl(url) ?: url
+        items.removeAll { it.url == normalized || it.url == url }
     }
 
     fun clear() {
@@ -66,10 +67,12 @@ class BookmarkList(initial: List<Bookmark> = emptyList()) {
      * @return Number of new bookmarks successfully imported.
      */
     fun import(newEntries: List<Bookmark>): Int {
+        val existingUrls = HashSet<String>(items.size)
+        for (item in items) existingUrls.add(item.url)
         var count = 0
         newEntries.forEach { entry ->
             val normalized = normalizeWebUrl(entry.url) ?: return@forEach
-            if (items.none { it.url == normalized }) {
+            if (existingUrls.add(normalized)) {
                 items.add(entry.copy(url = normalized, title = entry.title.trim()))
                 count++
             }

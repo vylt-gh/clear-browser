@@ -550,8 +550,39 @@ private fun QuickDialDialog(
     onDelete: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
-    var url by remember { mutableStateOf(initialUrl) }
-    var title by remember { mutableStateOf(initialTitle) }
+    var url by androidx.compose.runtime.saveable.rememberSaveable(initialUrl) { mutableStateOf(initialUrl) }
+    var title by androidx.compose.runtime.saveable.rememberSaveable(initialTitle) { mutableStateOf(initialTitle) }
+    val urlLooksValid = remember(url) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) {
+            false
+        } else {
+            val candidate = if (trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                trimmed
+            } else {
+                "https://$trimmed"
+            }
+            val authority = candidate.substringAfter("://")
+                .substringBefore('/')
+                .substringBefore('?')
+                .substringBefore('#')
+            if (authority.contains('@')) {
+                false
+            } else {
+                val host = if (authority.startsWith("[")) {
+                    val close = authority.indexOf(']')
+                    if (close >= 0) authority.substring(0, close + 1).lowercase() else ""
+                } else {
+                    authority.substringBefore(':').lowercase()
+                }
+                val isIpv6 = host.startsWith("[") && host.endsWith("]") && host.length > 2
+                val isDomain = host.contains('.') && !host.startsWith('.') && !host.endsWith('.') && !host.contains("..")
+                host.isNotBlank() && (isDomain || isIpv6 || host == "localhost")
+            }
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -563,6 +594,10 @@ private fun QuickDialDialog(
                     onValueChange = { url = it },
                     label = { Text("URL") },
                     placeholder = { Text("example.com") },
+                    isError = url.isNotBlank() && !urlLooksValid,
+                    supportingText = if (url.isNotBlank() && !urlLooksValid) {
+                        { Text("Enter a valid domain or URL") }
+                    } else null,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -578,7 +613,7 @@ private fun QuickDialDialog(
         confirmButton = {
             TextButton(
                 onClick = { onConfirm(url, title) },
-                enabled = url.isNotBlank(),
+                enabled = urlLooksValid,
             ) {
                 Text(if (isEdit) "Save" else "Add")
             }

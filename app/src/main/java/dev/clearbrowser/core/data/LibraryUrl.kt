@@ -23,9 +23,31 @@ package dev.clearbrowser.core.data
 fun normalizeWebUrl(url: String): String? {
     val trimmed = url.trim()
     if (trimmed.isEmpty()) return null
-    val scheme = trimmed.substringBefore(':').lowercase()
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd <= 0) return null
+    val scheme = trimmed.substring(0, schemeEnd).lowercase()
     if (scheme != "http" && scheme != "https") return null
-    val withoutFragment = trimmed.substringBefore('#')
-    if (withoutFragment.substringAfter("://").isBlank()) return null
-    return withoutFragment
+    val rest = trimmed.substring(schemeEnd + 3).substringBefore('#')
+    val pathStart = rest.indexOfFirst { it == '/' || it == '?' }
+    val rawAuthority = if (pathStart >= 0) rest.substring(0, pathStart) else rest
+    val suffix = if (pathStart >= 0) rest.substring(pathStart) else ""
+    if (rawAuthority.isBlank()) return null
+
+    val atIdx = rawAuthority.lastIndexOf('@')
+    val userinfo = if (atIdx >= 0) rawAuthority.substring(0, atIdx + 1) else ""
+    val hostPort = if (atIdx >= 0) rawAuthority.substring(atIdx + 1) else rawAuthority
+    val (rawHost, rawPort) = if (hostPort.startsWith("[")) {
+        val close = hostPort.indexOf(']')
+        if (close < 0) return null
+        val h = hostPort.substring(0, close + 1)
+        val p = if (close + 1 < hostPort.length && hostPort[close + 1] == ':') hostPort.substring(close + 2) else ""
+        h to p
+    } else {
+        hostPort.substringBefore(':') to hostPort.substringAfter(':', "")
+    }
+    if (rawHost.isBlank()) return null
+    val normalizedHost = rawHost.lowercase()
+    val defaultPort = if (scheme == "https") "443" else "80"
+    val portPart = if (rawPort.isNotEmpty() && rawPort != defaultPort) ":$rawPort" else ""
+    return "$scheme://$userinfo$normalizedHost$portPart$suffix"
 }

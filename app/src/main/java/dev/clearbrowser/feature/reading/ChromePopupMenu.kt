@@ -8,9 +8,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.AddToHomeScreen
@@ -101,7 +104,11 @@ class BubbleShape(
             lineTo(w, h - cr)
             quadraticTo(w, h, w - cr, h)
 
-            val arrowRight = w - aOffset
+            val arrowRight = if (layoutDirection == LayoutDirection.Rtl) {
+                aOffset + aw
+            } else {
+                w - aOffset
+            }
             val arrowLeft = arrowRight - aw
             val arrowTipX = (arrowLeft + arrowRight) / 2f
 
@@ -139,10 +146,15 @@ class ChromePopupPositionProvider(
         val marginPx = with(density) { 12.dp.roundToPx() }
 
         val anchorCenterX = anchorBounds.left + anchorBounds.width / 2
-        val targetPopupX = anchorCenterX - (popupContentSize.width - arrowTipPx)
-        val x = targetPopupX.coerceIn(marginPx, windowSize.width - popupContentSize.width - marginPx)
+        val targetPopupX = if (layoutDirection == LayoutDirection.Rtl) {
+            anchorCenterX - arrowTipPx
+        } else {
+            anchorCenterX - (popupContentSize.width - arrowTipPx)
+        }
+        val maxLeft = (windowSize.width - popupContentSize.width - marginPx).coerceAtLeast(marginPx)
+        val x = targetPopupX.coerceIn(marginPx, maxLeft)
 
-        val y = anchorBounds.top - popupContentSize.height - gapPx
+        val y = (anchorBounds.top - popupContentSize.height - gapPx).coerceAtLeast(marginPx)
         return IntOffset(x, y)
     }
 }
@@ -321,9 +333,14 @@ internal fun PopupSurface(
             BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
     }
 
+    val maxPopupHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp - 120)
+        .coerceAtLeast(120)
+        .dp
+
     Surface(
         modifier = modifier
             .width(240.dp)
+            .heightIn(max = maxPopupHeight)
             .shadow(
                 elevation = elevation,
                 shape = shape,
@@ -341,7 +358,8 @@ internal fun PopupSurface(
                     bottom = if (chromeTheme == ChromeTheme.CLEAR) 18.dp else 8.dp,
                     start = 6.dp,
                     end = 6.dp,
-                ),
+                )
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(2.dp),
             content = content,
         )

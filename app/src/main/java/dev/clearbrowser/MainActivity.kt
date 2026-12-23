@@ -74,25 +74,34 @@ class MainActivity : ComponentActivity() {
     private val quickDialStore: dev.clearbrowser.core.data.QuickDialStore
         get() = app.quickDial
 
-    internal val downloads: dev.clearbrowser.core.data.DownloadsStore by lazy {
-        dev.clearbrowser.core.data.DownloadsStore(applicationContext)
-    }
+    internal val downloads: dev.clearbrowser.core.data.DownloadsStore
+        get() = app.downloads
 
     private val sitePermissions: dev.clearbrowser.core.data.SitePermissionStore
         get() = app.sitePermissions
 
-    private val downloadReceiver = object : BroadcastReceiver() {
+    private val downloadCompleteReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            when (intent?.action) {
-                DownloadManager.ACTION_DOWNLOAD_COMPLETE -> {
-                    vm?.refreshDownloads()
-                }
-                dev.clearbrowser.core.data.DownloadNotificationManager.ACTION_CANCEL_DOWNLOAD -> {
-                    val id = intent.getLongExtra(dev.clearbrowser.core.data.DownloadNotificationManager.EXTRA_DOWNLOAD_ID, -1L)
-                    if (id != -1L) {
-                        lifecycleScope.launch {
+            if (intent?.action == DownloadManager.ACTION_DOWNLOAD_COMPLETE) {
+                vm?.refreshDownloads()
+            }
+        }
+    }
+
+    private val downloadCancelReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == dev.clearbrowser.core.data.DownloadNotificationManager.ACTION_CANCEL_DOWNLOAD) {
+                val id = intent.getLongExtra(dev.clearbrowser.core.data.DownloadNotificationManager.EXTRA_DOWNLOAD_ID, -1L)
+                if (id != -1L) {
+                    val pending = goAsync()
+                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                        try {
                             downloads.remove(id)
-                            Toast.makeText(this@MainActivity, R.string.download_cancelled, Toast.LENGTH_SHORT).show()
+                            runOnUiThread {
+                                Toast.makeText(this@MainActivity, R.string.download_cancelled, Toast.LENGTH_SHORT).show()
+                            }
+                        } finally {
+                            pending.finish()
                         }
                     }
                 }
@@ -101,8 +110,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openDownload(item: dev.clearbrowser.core.data.DownloadItem) {
+        if (item.status != DownloadManager.STATUS_SUCCESSFUL) {
+            Toast.makeText(this, R.string.download_cannot_open, Toast.LENGTH_SHORT).show()
+            return
+        }
         val uri = downloads.getUriForDownloadedFile(item.id)
-            ?: item.localUri?.let { Uri.parse(it) }
+            ?: item.localUri?.let { Uri.parse(it) }?.takeIf { it.scheme.equals("content", ignoreCase = true) }
         if (uri != null) {
             val mime = downloads.getMimeTypeForDownloadedFile(item.id)
                 ?: item.mimeType
@@ -122,7 +135,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun sharePage(url: String, title: String) {
-        if (url.isBlank() || url.startsWith("about:")) return
+        if (!dev.clearbrowser.core.data.isExternalIntentUrlAllowed(url)) return
         val sendIntent = Intent().apply {
             action = Intent.ACTION_SEND
             putExtra(Intent.EXTRA_TEXT, url)
@@ -131,7 +144,9 @@ class MainActivity : ComponentActivity() {
             }
             type = "text/plain"
         }
-        startActivity(Intent.createChooser(sendIntent, null))
+        runCatching {
+            startActivity(Intent.createChooser(sendIntent, null))
+        }
     }
 
     private fun copyLink(url: String) {
@@ -143,7 +158,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun addToHomeScreen(url: String, title: String) {
-        if (url.isBlank() || url.startsWith("about:")) return
+        if (!dev.clearbrowser.core.data.isExternalIntentUrlAllowed(url)) return
         if (!ShortcutManagerCompat.isRequestPinShortcutSupported(this)) {
             Toast.makeText(this, R.string.toast_shortcut_not_supported, Toast.LENGTH_SHORT).show()
             return
@@ -154,8 +169,8 @@ class MainActivity : ComponentActivity() {
             component = ComponentName(this@MainActivity, MainActivity::class.java)
         }
 
-        val host = runCatching { Uri.parse(url).host }.getOrNull()
-        val cachedFavicon = host?.let { faviconStore.getFromMemory(it) }
+        val faviconKey = dev.clearbrowser.core.data.extractFaviconHost(url)
+        val cachedFavicon = faviconKey?.let { faviconStore.getFromMemory(it) }
 
         val iconCompat = if (cachedFavicon != null && !cachedFavicon.isRecycled) {
             val size = 192
@@ -169,21 +184,29 @@ class MainActivity : ComponentActivity() {
             val scaledFavicon = Bitmap.createScaledBitmap(cachedFavicon, targetFaviconSize, targetFaviconSize, true)
             val offset = (size - targetFaviconSize) / 2f
             canvas.drawBitmap(scaledFavicon, offset, offset, null)
+            if (scaledFavicon !== cachedFavicon) {
+                scaledFavicon.recycle()
+            }
             IconCompat.createWithBitmap(output)
         } else {
             IconCompat.createWithResource(this, R.mipmap.ic_launcher)
         }
 
-        val label = title.ifBlank { host ?: url }.take(25)
-        val pinShortcutInfo = ShortcutInfoCompat.Builder(this, "shortcut_${url.hashCode()}")
+        val shortcutId = "shortcut_" + java.security.MessageDigest.getInstance("SHA-256")
+            .digest(url.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(24)
+        val label = title.ifBlank { faviconKey ?: url }.take(25)
+        val pinShortcutInfo = ShortcutInfoCompat.Builder(this, shortcutId)
             .setShortLabel(label)
-            .setLongLabel(title.ifBlank { host ?: url })
+            .setLongLabel(title.ifBlank { faviconKey ?: url })
             .setIcon(iconCompat)
             .setIntent(shortcutIntent)
             .build()
 
-        ShortcutManagerCompat.requestPinShortcut(this, pinShortcutInfo, null)
-        Toast.makeText(this, R.string.toast_adding_to_homescreen, Toast.LENGTH_SHORT).show()
+        if (ShortcutManagerCompat.requestPinShortcut(this, pinShortcutInfo, null)) {
+            Toast.makeText(this, R.string.toast_adding_to_homescreen, Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -205,15 +228,17 @@ class MainActivity : ComponentActivity() {
         // system's contrast scrim would double up into a visible band.
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
-        val filter = IntentFilter().apply {
-            addAction(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
-            addAction(dev.clearbrowser.core.data.DownloadNotificationManager.ACTION_CANCEL_DOWNLOAD)
-        }
         ContextCompat.registerReceiver(
             this,
-            downloadReceiver,
-            filter,
+            downloadCompleteReceiver,
+            IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
             ContextCompat.RECEIVER_EXPORTED,
+        )
+        ContextCompat.registerReceiver(
+            this,
+            downloadCancelReceiver,
+            IntentFilter(dev.clearbrowser.core.data.DownloadNotificationManager.ACTION_CANCEL_DOWNLOAD),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
         )
 
         super.onCreate(savedInstanceState)
@@ -252,7 +277,8 @@ class MainActivity : ComponentActivity() {
      * must not let a private window come back at all.
      */
     override fun onDestroy() {
-        runCatching { unregisterReceiver(downloadReceiver) }
+        runCatching { unregisterReceiver(downloadCompleteReceiver) }
+        runCatching { unregisterReceiver(downloadCancelReceiver) }
         vm?.onHostDestroyed(finishing = !isChangingConfigurations)
         vm = null
         super.onDestroy()
@@ -301,10 +327,16 @@ class MainActivity : ComponentActivity() {
                 handleDebugAutomationCommand(command, action, intent, viewModel)
             }
             intent.dataString != null -> {
-                viewModel.navigate(intent.dataString!!)
+                val url = intent.dataString
+                if (dev.clearbrowser.core.data.isExternalIntentUrlAllowed(url)) {
+                    viewModel.openExternalUrl(url!!)
+                }
             }
             intent.hasExtra("url") -> {
-                intent.getStringExtra("url")?.let { viewModel.navigate(it) }
+                val url = intent.getStringExtra("url")
+                if (dev.clearbrowser.core.data.isExternalIntentUrlAllowed(url)) {
+                    viewModel.openExternalUrl(url!!)
+                }
             }
         }
     }
@@ -599,13 +631,18 @@ class MainActivity : ComponentActivity() {
             contract = androidx.activity.result.contract.ActivityResultContracts.CreateDocument("text/html"),
         ) { uri ->
             if (uri != null) {
-                runCatching {
-                    contentResolver.openOutputStream(uri)?.use { os ->
-                        os.write(viewModel.exportBookmarksHtml().toByteArray(Charsets.UTF_8))
+                lifecycleScope.launch {
+                    val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching {
+                            val bytes = viewModel.exportBookmarksHtml().toByteArray(Charsets.UTF_8)
+                            contentResolver.openOutputStream(uri)?.use { os -> os.write(bytes) }
+                        }
                     }
-                    Toast.makeText(this@MainActivity, R.string.toast_bookmarks_exported, Toast.LENGTH_SHORT).show()
-                }.onFailure {
-                    Toast.makeText(this@MainActivity, "Failed to export bookmarks", Toast.LENGTH_SHORT).show()
+                    if (result.isSuccess) {
+                        Toast.makeText(this@MainActivity, R.string.toast_bookmarks_exported, Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "Failed to export bookmarks", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -614,18 +651,39 @@ class MainActivity : ComponentActivity() {
             contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
         ) { uri ->
             if (uri != null) {
-                runCatching {
-                    val content = contentResolver.openInputStream(uri)?.use { inputStream ->
-                        inputStream.bufferedReader(Charsets.UTF_8).readText()
-                    }.orEmpty()
-                    val count = viewModel.importBookmarks(content)
+                lifecycleScope.launch {
+                    val maxBytes = 10 * 1024 * 1024 // 10 MB safety cap against OOM
+                    val readResult = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching {
+                            contentResolver.openInputStream(uri)?.use { input ->
+                                val buf = ByteArray(8192)
+                                val out = java.io.ByteArrayOutputStream()
+                                var total = 0
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n == -1) break
+                                    total += n
+                                    if (total > maxBytes) error("Bookmark file exceeds 10 MB limit")
+                                    out.write(buf, 0, n)
+                                }
+                                String(out.toByteArray(), Charsets.UTF_8)
+                            }.orEmpty()
+                        }
+                    }
+                    val content = readResult.getOrNull()
+                    if (content == null) {
+                        Toast.makeText(this@MainActivity, "Failed to import bookmarks", Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
+                    val count = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        viewModel.importBookmarksRaw(content)
+                    }
+                    viewModel.recordImportedBookmarksCount(count)
                     Toast.makeText(
                         this@MainActivity,
                         getString(R.string.toast_bookmarks_imported, count),
                         Toast.LENGTH_SHORT,
                     ).show()
-                }.onFailure {
-                    Toast.makeText(this@MainActivity, "Failed to import bookmarks", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -657,9 +715,9 @@ class MainActivity : ComponentActivity() {
             pendingInitialIntent = null
             if (initial != null) {
                 val startUrl = initial.dataString
-                if (!startUrl.isNullOrBlank()) {
-                    viewModel.setStartUrl(startUrl)
-                } else {
+                if (dev.clearbrowser.core.data.isExternalIntentUrlAllowed(startUrl)) {
+                    viewModel.setStartUrl(startUrl!!)
+                } else if (startUrl.isNullOrBlank()) {
                     handleIntent(initial)
                 }
             }
@@ -708,6 +766,8 @@ class MainActivity : ComponentActivity() {
         BackHandler(enabled = true) {
             val canBack = viewModel.canGoBack()
             when {
+                state.onboardingVisible -> viewModel.completeOnboarding()
+                !state.settings.onboardingCompleted -> finish()
                 // Fullscreen video / element is highest priority to exit on back press.
                 state.isFullscreen -> viewModel.exitFullScreen()
                 // Find in page is dismissed before sheet/history navigation.
@@ -809,6 +869,7 @@ class MainActivity : ComponentActivity() {
                         mimeType = null,
                         contentLength = -1L,
                         suggestedFilename = dev.clearbrowser.core.engine.DownloadFilenameResolver.resolve(url, null, null),
+                        isPrivate = viewModel.state.value.incognito,
                     ),
                 )
             },
@@ -823,7 +884,7 @@ class MainActivity : ComponentActivity() {
             },
             onCloseTab = viewModel::closeTab,
             onNewTab = {
-                viewModel.newTab()
+                viewModel.newTab(isPrivate = viewModel.state.value.incognito)
                 viewModel.closeTabs()
             },
             onNewPrivateTab = {
@@ -856,7 +917,7 @@ class MainActivity : ComponentActivity() {
             onDynamicColorChange = settings::setDynamicColor,
             onImmersiveChange = { viewModel.setImmersive(it) },
             onIncognitoChange = viewModel::setIncognito,
-            onDismissJsDialog = viewModel::dismissJsDialog,
+            onDismissJsDialog = viewModel::dismissJsDialogIfCurrent,
             onOmniboxQueryChange = viewModel::onOmniboxQueryChanged,
             onAppThemeChange = settings::setAppTheme,
             onWebThemeChange = settings::setWebTheme,
@@ -907,15 +968,8 @@ class MainActivity : ComponentActivity() {
             roleManager?.isRoleHeld(RoleManager.ROLE_BROWSER) == true
         } else {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://clearbrowser.dev"))
-            val resolveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.resolveActivity(
-                    intent,
-                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
-            }
+            @Suppress("DEPRECATION")
+            val resolveInfo = packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
             resolveInfo?.activityInfo?.packageName == packageName
         }
     }

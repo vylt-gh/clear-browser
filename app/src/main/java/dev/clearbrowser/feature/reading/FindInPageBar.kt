@@ -116,24 +116,34 @@ fun FindInPageBar(
 
                 IconButton(
                     onClick = onPrevious,
+                    enabled = totalMatches > 0,
                     modifier = Modifier.size(32.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowUp,
                         contentDescription = stringResource(R.string.find_in_page_prev),
-                        tint = MaterialTheme.colorScheme.onSurface,
+                        tint = if (totalMatches > 0) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                        },
                         modifier = Modifier.size(20.dp),
                     )
                 }
 
                 IconButton(
                     onClick = onNext,
+                    enabled = totalMatches > 0,
                     modifier = Modifier.size(32.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowDown,
                         contentDescription = stringResource(R.string.find_in_page_next),
-                        tint = MaterialTheme.colorScheme.onSurface,
+                        tint = if (totalMatches > 0) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                        },
                         modifier = Modifier.size(20.dp),
                     )
                 }

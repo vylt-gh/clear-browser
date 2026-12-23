@@ -130,13 +130,9 @@ fun OnboardingScreen(
     val pagerState = rememberPagerState(pageCount = { 4 })
     val coroutineScope = rememberCoroutineScope()
 
-    BackHandler(enabled = true) {
-        if (pagerState.currentPage > 0) {
-            coroutineScope.launch {
-                pagerState.animateScrollToPage(pagerState.currentPage - 1)
-            }
-        } else {
-            onFinish()
+    BackHandler(enabled = pagerState.currentPage > 0) {
+        coroutineScope.launch {
+            pagerState.animateScrollToPage(pagerState.currentPage - 1)
         }
     }
 
@@ -737,13 +733,14 @@ private fun DummyChromePreview(
                     .background(colorScheme.surfaceContainer)
             }
 
+            val offsetSign = if (androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl) -1f else 1f
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .width(currentWidth)
                     .height(handleSize)
                     .graphicsLayer {
-                        translationX = currentOffset.toPx()
+                        translationX = currentOffset.toPx() * offsetSign
                         translationY = animatedOffsetY.toPx()
                         alpha = hideAlpha
                     }

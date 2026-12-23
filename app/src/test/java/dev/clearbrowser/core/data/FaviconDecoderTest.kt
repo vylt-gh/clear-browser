@@ -219,4 +219,46 @@ class FaviconDecoderTest {
         assertEquals(0xFF00FF00.toInt(), pixels[2])
         assertEquals(0xFFFF0000.toInt(), pixels[3])
     }
+
+    @Test
+    fun extractFaviconHost_stripsUserinfoAndRejectsTraversal() {
+        assertEquals("good.com", extractFaviconHost("https://user:pass@good.com/path"))
+        assertNull(extractFaviconHost("https://a..b/favicon.ico"))
+    }
+
+    @Test
+    fun icoParser_rejectsInvalidBitCountAndTopDownHeightDecodesRightSideUp() {
+        // Bad bitCount (65535) must not overflow and must return null
+        val w = 2
+        val h = 2
+        val xorStride = ((w * 32 + 31) / 32) * 4
+        val xorBytes = ByteArray(xorStride * h)
+        // Top-down: row 0 in file IS top row (y=0): red
+        xorBytes[0] = 0; xorBytes[1] = 0; xorBytes[2] = 255.toByte(); xorBytes[3] = 255.toByte()
+        xorBytes[4] = 0; xorBytes[5] = 0; xorBytes[6] = 255.toByte(); xorBytes[7] = 255.toByte()
+        // Row 1 in file IS bottom row (y=1): blue
+        xorBytes[8] = 255.toByte(); xorBytes[9] = 0; xorBytes[10] = 0; xorBytes[11] = 255.toByte()
+        xorBytes[12] = 255.toByte(); xorBytes[13] = 0; xorBytes[14] = 0; xorBytes[15] = 255.toByte()
+
+        val resSize = 40 + xorBytes.size
+        val buf = ByteBuffer.allocate(6 + 16 + resSize).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putShort(0); buf.putShort(1); buf.putShort(1)
+        buf.put(w.toByte()); buf.put(h.toByte()); buf.put(0); buf.put(0)
+        buf.putShort(1); buf.putShort(32); buf.putInt(resSize); buf.putInt(22)
+        buf.putInt(40); buf.putInt(w); buf.putInt(-h * 2) // negative height = top-down
+        buf.putShort(1); buf.putShort(32); buf.putInt(0); buf.putInt(xorBytes.size)
+        buf.putInt(0); buf.putInt(0); buf.putInt(0); buf.putInt(0)
+        buf.put(xorBytes)
+
+        val parsed = IcoParser.parse(buf.array())
+        assertNotNull(parsed)
+        assertEquals(0xFFFF0000.toInt(), parsed!!.dibPixels!![0])
+        assertEquals(0xFF0000FF.toInt(), parsed.dibPixels[2])
+
+        // Corrupt bitCount = 0xFFFF
+        val badBuf = buf.array().copyOf()
+        badBuf[22 + 14] = 0xFF.toByte()
+        badBuf[22 + 15] = 0xFF.toByte()
+        assertNull(IcoParser.parse(badBuf))
+    }
 }

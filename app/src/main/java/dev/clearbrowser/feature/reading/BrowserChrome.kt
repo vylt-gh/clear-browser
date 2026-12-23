@@ -2,7 +2,6 @@ package dev.clearbrowser.feature.reading
 
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -60,6 +59,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,6 +75,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
@@ -84,6 +85,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import androidx.compose.ui.window.Popup
@@ -93,8 +95,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import dev.clearbrowser.R
 import dev.clearbrowser.core.data.AppTheme
-import dev.clearbrowser.core.data.BrowserSettings
-import dev.clearbrowser.core.data.ChromePosition
 import dev.clearbrowser.core.data.ChromeTheme
 import dev.clearbrowser.core.data.SearchSuggestion
 import dev.clearbrowser.core.theme.chromeFadeSpec
@@ -193,10 +193,12 @@ fun ChromeSurface(
 
     val handleExisted = if (collapsed) handlePresentWhenCollapsed else hadHandleWhenCollapsed
 
-    val initialText = remember(state.url, state.chromeMode) {
+    // Only reset omnibox text when entering/leaving EXPANDED mode, so redirects or
+    // history.pushState updates never wipe what the user is actively typing.
+    val initialText = remember(state.chromeMode) {
         if (state.isStartPage) "" else state.url
     }
-    var omniboxText by remember(state.url, state.chromeMode) {
+    var omniboxText by remember(state.chromeMode) {
         mutableStateOf(TextFieldValue(initialText, TextRange(0, initialText.length)))
     }
 
@@ -212,15 +214,21 @@ fun ChromeSurface(
 
     val density = LocalDensity.current
     val bounds = remember { android.graphics.RectF() }
+    val lastDispatchedBounds = remember { android.graphics.RectF() }
+
+    val currentOnBoundsChanged by rememberUpdatedState(onBoundsChanged)
 
     // Track the animated width, not the target: the page should not be able to
     // be tapped through a bar that is on its way somewhere.
     LaunchedEffect(progress, handleExisted) {
-        if (progress <= 0.01f && !handleExisted) onBoundsChanged(null)
+        if (progress <= 0.01f && !handleExisted) {
+            lastDispatchedBounds.setEmpty()
+            currentOnBoundsChanged(null)
+        }
     }
 
     DisposableEffect(Unit) {
-        onDispose { onBoundsChanged(null) }
+        onDispose { currentOnBoundsChanged(null) }
     }
 
     BoxWithConstraints(
@@ -238,6 +246,10 @@ fun ChromeSurface(
         val maxOffsetPx = with(density) { maxOffsetDp.toPx() }
 
         var dragOffsetPx by remember { mutableFloatStateOf(0f) }
+        val isHandleActive = progress <= 0.5f
+        LaunchedEffect(isHandleActive) {
+            if (!isHandleActive) dragOffsetPx = 0f
+        }
         val baseRatio = state.settings.handlePositionRatio.coerceIn(0f, 1f)
         val baseOffsetPx = maxOffsetPx * baseRatio
         val currentHandleOffsetPx = (baseOffsetPx + dragOffsetPx).coerceIn(0f, maxOffsetPx)
@@ -255,7 +267,11 @@ fun ChromeSurface(
 
         val isDark = resolveIsDark(state.settings.appTheme, isSystemInDarkTheme())
         val chromeTheme = state.settings.chromeTheme
-        val blur by backdropBlur.collectAsStateWithLifecycle()
+        val blur = if (chromeTheme == ChromeTheme.CLEAR || chromeTheme == ChromeTheme.ACRYLIC) {
+            backdropBlur.collectAsStateWithLifecycle().value
+        } else {
+            null
+        }
         val hideOffsetY = if (!handleExisted) lerpDp(HANDLE_SIZE + HANDLE_MARGIN * 3, 0.dp, progress) else 0.dp
         val expandedWidthPx = with(density) { expandedWidth.toPx() }
         val currentOffsetPx = with(density) { currentOffset.toPx() }
@@ -292,7 +308,6 @@ fun ChromeSurface(
             )
         }
 
-        val lastDispatchedBounds = remember { android.graphics.RectF() }
 
         Column(
             modifier = Modifier.fillMaxWidth(),
@@ -322,13 +337,21 @@ fun ChromeSurface(
                 )
             }
 
-            val chromeBarModifier = when (chromeTheme) {
+        val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+        val offsetSign = if (isRtl) -1f else 1f
+        val currentWidthPx = with(density) { currentWidth.toPx() }
+        val blurOffsetX = if (isRtl) {
+            -(expandedWidthPx - currentWidthPx - currentOffsetPx)
+        } else {
+            -currentOffsetPx
+        }
+        val chromeBarModifier = when (chromeTheme) {
                 ChromeTheme.CLEAR -> {
                     Modifier
                         .width(currentWidth)
                         .height(HANDLE_SIZE)
                         .graphicsLayer {
-                            translationX = currentOffset.toPx()
+                            translationX = currentOffset.toPx() * offsetSign
                             translationY = hideOffsetY.toPx()
                             if (!handleExisted) {
                                 alpha = (progress * 2f).coerceIn(0f, 1f)
@@ -343,10 +366,10 @@ fun ChromeSurface(
                         .clip(CircleShape)
                         .drawBehind {
                             val b = blur
-                            if (b != null) {
+                            if (b != null && size.height > 0f && expandedWidthPx > 0f) {
                                 drawImage(
                                     image = b,
-                                    dstOffset = IntOffset(-currentOffsetPx.roundToInt(), -hideOffsetYPx.roundToInt()),
+                                    dstOffset = IntOffset(blurOffsetX.roundToInt(), -hideOffsetYPx.roundToInt()),
                                     dstSize = IntSize(expandedWidthPx.roundToInt(), size.height.roundToInt()),
                                     filterQuality = FilterQuality.Low,
                                 )
@@ -360,7 +383,7 @@ fun ChromeSurface(
                         .width(currentWidth)
                         .height(HANDLE_SIZE)
                         .graphicsLayer {
-                            translationX = currentOffset.toPx()
+                            translationX = currentOffset.toPx() * offsetSign
                             translationY = hideOffsetY.toPx()
                             if (!handleExisted) {
                                 alpha = (progress * 2f).coerceIn(0f, 1f)
@@ -373,10 +396,10 @@ fun ChromeSurface(
                         .clip(CircleShape)
                         .drawBehind {
                             val b = blur
-                            if (b != null) {
+                            if (b != null && size.height > 0f && expandedWidthPx > 0f) {
                                 drawImage(
                                     image = b,
-                                    dstOffset = IntOffset(-currentOffsetPx.roundToInt(), -hideOffsetYPx.roundToInt()),
+                                    dstOffset = IntOffset(blurOffsetX.roundToInt(), -hideOffsetYPx.roundToInt()),
                                     dstSize = IntSize(expandedWidthPx.roundToInt(), size.height.roundToInt()),
                                     filterQuality = FilterQuality.Low,
                                 )
@@ -390,7 +413,7 @@ fun ChromeSurface(
                         .width(currentWidth)
                         .height(HANDLE_SIZE)
                         .graphicsLayer {
-                            translationX = currentOffset.toPx()
+                            translationX = currentOffset.toPx() * offsetSign
                             translationY = hideOffsetY.toPx()
                             if (!handleExisted) {
                                 alpha = (progress * 2f).coerceIn(0f, 1f)
@@ -409,6 +432,7 @@ fun ChromeSurface(
             Row(
                 modifier = chromeBarModifier
                     .onGloballyPositioned { coords ->
+                        if (progress <= 0.01f && !handleExisted) return@onGloballyPositioned
                         val window = coords.boundsInWindow()
                         if (window.left != lastDispatchedBounds.left ||
                             window.top != lastDispatchedBounds.top ||
@@ -417,7 +441,7 @@ fun ChromeSurface(
                         ) {
                             lastDispatchedBounds.set(window.left, window.top, window.right, window.bottom)
                             bounds.set(window.left, window.top, window.right, window.bottom)
-                            onBoundsChanged(bounds)
+                            currentOnBoundsChanged(android.graphics.RectF(bounds))
                         }
                     },
                 horizontalArrangement = when {
@@ -474,8 +498,11 @@ fun ChromeSurface(
                             .graphicsLayer { alpha = (1f - progress * 2f).coerceIn(0f, 1f) }
                             .draggable(
                                 orientation = Orientation.Horizontal,
+                                reverseDirection = isRtl,
                                 state = rememberDraggableState { delta ->
-                                    dragOffsetPx += delta
+                                    val minDrag = -baseOffsetPx
+                                    val maxDrag = maxOffsetPx - baseOffsetPx
+                                    dragOffsetPx = (dragOffsetPx + delta).coerceIn(minDrag, maxDrag)
                                 },
                                 onDragStopped = {
                                     val finalOffsetPx = (baseOffsetPx + dragOffsetPx).coerceIn(0f, maxOffsetPx)
@@ -679,13 +706,13 @@ private fun CompactBar(
                 // second gesture handler on top of its own is not something to
                 // rely on.
                 Box(
-                    modifier = Modifier.size(38.dp),
+                    modifier = Modifier.size(40.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     @OptIn(ExperimentalFoundationApi::class)
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(40.dp)
                             .clip(CircleShape)
                             .combinedClickable(
                                 onClick = { if (state.isLoading) onStop() else onReload() },
@@ -734,8 +761,10 @@ private fun CompactBar(
                     }
 
                     if (state.menuPopupVisible) {
+                        val density = LocalDensity.current
+                        val popupProvider = remember(density) { ChromePopupPositionProvider(density) }
                         Popup(
-                            popupPositionProvider = ChromePopupPositionProvider(LocalDensity.current),
+                            popupPositionProvider = popupProvider,
                             onDismissRequest = onDismissMenuPopup,
                             properties = PopupProperties(
                                 focusable = true,
@@ -808,12 +837,21 @@ private fun ExpandedOmnibox(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.padding(start = 8.dp, end = 4.dp),
     ) {
-        Icon(
-            imageVector = Icons.Rounded.Search,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(18.dp),
-        )
+        if (state.incognito) {
+            Icon(
+                imageVector = Icons.Rounded.VisibilityOff,
+                contentDescription = stringResource(R.string.chrome_private),
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp),
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Rounded.Search,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
         TextField(
             value = value,
             onValueChange = onValueChange,
@@ -857,7 +895,9 @@ private fun ExpandedOmnibox(
         ) {
             Icon(
                 imageVector = Icons.Rounded.Close,
-                contentDescription = stringResource(R.string.chrome_hide_chrome),
+                contentDescription = stringResource(
+                    if (value.text.isNotEmpty()) R.string.find_in_page_close else R.string.chrome_hide_chrome,
+                ),
             )
         }
     }

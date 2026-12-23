@@ -42,23 +42,63 @@ object BookmarkCodec {
     }
 
     private fun parseHtml(html: String): List<Bookmark> {
-        val regex = Regex("<A\\s+[^>]*HREF=[\"']([^\"']+)[\"'][^>]*>(.*?)</A>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        val addDateRegex = Regex("ADD_DATE=[\"']?([0-9]+)[\"']?", RegexOption.IGNORE_CASE)
+        val anchorRegex = Regex(
+            """<A\s+((?:[^>"']|"[^"]*"|'[^']*')*)>(.*?)</A>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
         val list = mutableListOf<Bookmark>()
-        for (match in regex.findAll(html)) {
-            val rawUrl = match.groupValues[1].trim()
-            val rawTitle = match.groupValues[2].trim()
-            val fullTag = match.value
-            val title = unescapeHtml(rawTitle)
-            val addDateMatch = addDateRegex.find(fullTag)
-            val seconds = addDateMatch?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-            val millis = if (seconds > 0) seconds * 1000L else System.currentTimeMillis()
-            val normalized = normalizeWebUrl(rawUrl)
+        val maxSeconds = Long.MAX_VALUE / 1000L
+        for (match in anchorRegex.findAll(html)) {
+            val attrs = parseTagAttributes(match.groupValues[1])
+            val rawUrl = attrs["href"]?.trim() ?: continue
+            val unescapedUrl = unescapeHtmlEntities(rawUrl)
+            val title = unescapeHtml(match.groupValues[2].trim())
+            val seconds = attrs["add_date"]?.trim()?.toLongOrNull() ?: 0L
+            val millis = if (seconds in 1..maxSeconds) seconds * 1000L else System.currentTimeMillis()
+            val normalized = normalizeWebUrl(unescapedUrl)
             if (normalized != null) {
                 list.add(Bookmark(url = normalized, title = title, createdAtMillis = millis))
             }
         }
         return list
+    }
+
+    /** Single-pass HTML attribute tokenizer so values inside quotes never match as attribute names. */
+    private fun parseTagAttributes(raw: String): Map<String, String> {
+        val result = HashMap<String, String>()
+        var i = 0
+        val n = raw.length
+        while (i < n) {
+            while (i < n && raw[i].isWhitespace()) i++
+            if (i >= n) break
+            val nameStart = i
+            while (i < n && !raw[i].isWhitespace() && raw[i] != '=' && raw[i] != '>') i++
+            val name = raw.substring(nameStart, i).lowercase()
+            while (i < n && raw[i].isWhitespace()) i++
+            if (i >= n || raw[i] != '=') continue
+            i++ // skip '='
+            while (i < n && raw[i].isWhitespace()) i++
+            if (i >= n) break
+            val value = when (raw[i]) {
+                '"', '\'' -> {
+                    val quote = raw[i++]
+                    val start = i
+                    while (i < n && raw[i] != quote) i++
+                    val v = raw.substring(start, i)
+                    if (i < n) i++ // skip closing quote
+                    v
+                }
+                else -> {
+                    val start = i
+                    while (i < n && !raw[i].isWhitespace() && raw[i] != '>') i++
+                    raw.substring(start, i)
+                }
+            }
+            if (name.isNotEmpty() && name !in result) {
+                result[name] = value
+            }
+        }
+        return result
     }
 
     private fun parseJson(jsonString: String): List<Bookmark> {
@@ -88,15 +128,40 @@ object BookmarkCodec {
             .replace("'", "&#39;")
     }
 
-    private fun unescapeHtml(text: String): String {
-        // Strip out any inner tags e.g. <b>...</b> inside bookmark title
-        val withoutTags = text.replace(Regex("<[^>]*>"), "")
-        return withoutTags.replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&apos;", "'")
-            .replace("&amp;", "&")
-            .trim()
+    /** Single-pass HTML entity decoder to prevent double-unescaping (e.g. `&#38;lt;` -> `&lt;`). */
+    private fun unescapeHtmlEntities(text: String): String {
+        return HTML_ENTITY_REGEX.replace(text) { match ->
+            val hex = match.groupValues[1]
+            val dec = match.groupValues[2]
+            val named = match.groupValues[3]
+            when {
+                hex.isNotEmpty() || dec.isNotEmpty() -> {
+                    val codePoint = if (hex.isNotEmpty()) hex.toIntOrNull(16) else dec.toIntOrNull(10)
+                    if (codePoint != null && Character.isValidCodePoint(codePoint) &&
+                        (!Character.isBmpCodePoint(codePoint) || !Character.isSurrogate(codePoint.toChar()))
+                    ) {
+                        String(Character.toChars(codePoint))
+                    } else {
+                        match.value
+                    }
+                }
+                else -> when (named.lowercase()) {
+                    "lt" -> "<"
+                    "gt" -> ">"
+                    "quot" -> "\""
+                    "apos" -> "'"
+                    "nbsp" -> " "
+                    "amp" -> "&"
+                    else -> match.value
+                }
+            }
+        }.trim()
     }
+
+    private fun unescapeHtml(text: String): String {
+        val withoutTags = text.replace(Regex("<[^>]*>"), "")
+        return unescapeHtmlEntities(withoutTags)
+    }
+
+    private val HTML_ENTITY_REGEX = Regex("&#(?:[xX]([0-9a-fA-F]{1,6})|([0-9]{1,7}));|&(lt|gt|quot|apos|nbsp|amp);", RegexOption.IGNORE_CASE)
 }

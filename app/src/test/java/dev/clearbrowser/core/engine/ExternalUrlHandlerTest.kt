@@ -77,4 +77,30 @@ class ExternalUrlHandlerTest {
             action,
         )
     }
+
+    @Test
+    fun intentWithUnsafeDataSchemeIsBlocked() {
+        val fileIntent = "intent:///etc/passwd#Intent;scheme=file;end"
+        assertEquals(
+            ExternalUrlAction.HandledNone,
+            ExternalUrlHandler.handle(fileIntent, canResolve = { true }),
+        )
+        val contentIntent = "intent://provider/secret#Intent;scheme=content;end"
+        assertEquals(
+            ExternalUrlAction.HandledNone,
+            ExternalUrlHandler.handle(contentIntent, canResolve = { true }),
+        )
+        assertEquals(
+            ExternalUrlAction.HandledNone,
+            ExternalUrlHandler.handle("content://some.provider/data", canResolve = { true }),
+        )
+    }
+
+    @Test
+    fun leadingWhitespaceDoesNotBypassSchemeCheck() {
+        assertEquals(
+            ExternalUrlAction.PassToBrowser,
+            ExternalUrlHandler.handle("  https://example.com", canResolve = { true }),
+        )
+    }
 }

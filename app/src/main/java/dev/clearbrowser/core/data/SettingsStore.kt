@@ -123,6 +123,8 @@ class SettingsStore(context: Context) {
     private val _state = MutableStateFlow(read())
     val state: StateFlow<BrowserSettings> = _state.asStateFlow()
 
+    private val lock = Any()
+
     fun setAutoHideChrome(enabled: Boolean) = update { it.copy(autoHideChrome = enabled) }
 
     fun setImmersiveMode(enabled: Boolean) = update { it.copy(immersiveMode = enabled) }
@@ -138,7 +140,10 @@ class SettingsStore(context: Context) {
         }
 
     fun setHandlePositionRatio(ratio: Float) =
-        update { it.copy(handlePositionRatio = ratio.coerceIn(0f, 1f)) }
+        update {
+            val safe = if (ratio.isFinite()) ratio.coerceIn(0f, 1f) else 0.5f
+            it.copy(handlePositionRatio = safe)
+        }
 
     fun setDynamicColor(enabled: Boolean) = update { it.copy(dynamicColor = enabled) }
 
@@ -148,7 +153,7 @@ class SettingsStore(context: Context) {
 
     fun setWebTheme(theme: WebTheme) = update { it.copy(webTheme = theme) }
 
-    fun setTextZoom(zoom: Int) = update { it.copy(textZoom = zoom) }
+    fun setTextZoom(zoom: Int) = update { it.copy(textZoom = zoom.coerceIn(MIN_TEXT_ZOOM, MAX_TEXT_ZOOM)) }
 
     fun setChromeTheme(theme: ChromeTheme) = update { it.copy(chromeTheme = theme) }
 
@@ -160,70 +165,87 @@ class SettingsStore(context: Context) {
 
     fun setAutoAcceptAllPermissions(enabled: Boolean) = update { it.copy(autoAcceptAllPermissions = enabled) }
 
-    fun setAutoAcceptPermissions(permissions: Set<String>) = update { it.copy(autoAcceptPermissions = permissions) }
+    fun setAutoAcceptPermissions(permissions: Set<String>) =
+        update { it.copy(autoAcceptPermissions = permissions.toSet()) }
 
     fun setAutoAcceptPermission(permissionKey: String, enabled: Boolean) = update {
         val current = it.autoAcceptPermissions.toMutableSet()
         if (enabled) current.add(permissionKey) else current.remove(permissionKey)
-        it.copy(autoAcceptPermissions = current)
+        it.copy(autoAcceptPermissions = current.toSet())
     }
 
     fun setOnboardingCompleted(completed: Boolean = true) =
         update { it.copy(onboardingCompleted = completed) }
 
     private inline fun update(transform: (BrowserSettings) -> BrowserSettings) {
-        val next = transform(_state.value)
-        _state.value = next
-        prefs.edit()
-            .putBoolean(KEY_AUTO_HIDE, next.autoHideChrome)
-            .putBoolean(KEY_IMMERSIVE, next.immersiveMode)
-            .putString(KEY_POSITION, next.chromePosition.name)
-            .putFloat(KEY_HANDLE_POSITION_RATIO, next.handlePositionRatio)
-            .putBoolean(KEY_DYNAMIC, next.dynamicColor)
-            .putString(KEY_SEARCH_ENGINE, next.searchEngine.name)
-            .putString(KEY_APP_THEME, next.appTheme.name)
-            .putString(KEY_WEB_THEME, next.webTheme.name)
-            .putInt(KEY_TEXT_ZOOM, next.textZoom)
-            .putString(KEY_CHROME_THEME, next.chromeTheme.name)
-            .putBoolean(KEY_HIDE_HANDLE, next.hideHandle)
-            .putBoolean(KEY_PULL_TO_REFRESH, next.pullToRefresh)
-            .putBoolean(KEY_CANOPY_DOWNLOADS, next.canopyDownloads)
-            .putBoolean(KEY_AUTO_ACCEPT_ALL_PERMISSIONS, next.autoAcceptAllPermissions)
-            .putStringSet(KEY_AUTO_ACCEPT_PERMISSIONS, next.autoAcceptPermissions)
-            .putBoolean(KEY_ONBOARDING_COMPLETED, next.onboardingCompleted)
-            .apply()
+        synchronized(lock) {
+            val prev = _state.value
+            val next = transform(prev)
+            if (next == prev) return
+            _state.value = next
+            val editor = prefs.edit()
+            if (next.autoHideChrome != prev.autoHideChrome) editor.putBoolean(KEY_AUTO_HIDE, next.autoHideChrome)
+            if (next.immersiveMode != prev.immersiveMode) editor.putBoolean(KEY_IMMERSIVE, next.immersiveMode)
+            if (next.chromePosition != prev.chromePosition) editor.putString(KEY_POSITION, next.chromePosition.name)
+            if (next.handlePositionRatio != prev.handlePositionRatio) editor.putFloat(KEY_HANDLE_POSITION_RATIO, next.handlePositionRatio)
+            if (next.dynamicColor != prev.dynamicColor) editor.putBoolean(KEY_DYNAMIC, next.dynamicColor)
+            if (next.searchEngine != prev.searchEngine) editor.putString(KEY_SEARCH_ENGINE, next.searchEngine.name)
+            if (next.appTheme != prev.appTheme) editor.putString(KEY_APP_THEME, next.appTheme.name)
+            if (next.webTheme != prev.webTheme) editor.putString(KEY_WEB_THEME, next.webTheme.name)
+            if (next.textZoom != prev.textZoom) editor.putInt(KEY_TEXT_ZOOM, next.textZoom)
+            if (next.chromeTheme != prev.chromeTheme) editor.putString(KEY_CHROME_THEME, next.chromeTheme.name)
+            if (next.hideHandle != prev.hideHandle) editor.putBoolean(KEY_HIDE_HANDLE, next.hideHandle)
+            if (next.pullToRefresh != prev.pullToRefresh) editor.putBoolean(KEY_PULL_TO_REFRESH, next.pullToRefresh)
+            if (next.canopyDownloads != prev.canopyDownloads) editor.putBoolean(KEY_CANOPY_DOWNLOADS, next.canopyDownloads)
+            if (next.autoAcceptAllPermissions != prev.autoAcceptAllPermissions) {
+                editor.putBoolean(KEY_AUTO_ACCEPT_ALL_PERMISSIONS, next.autoAcceptAllPermissions)
+            }
+            if (next.autoAcceptPermissions != prev.autoAcceptPermissions) {
+                editor.putStringSet(KEY_AUTO_ACCEPT_PERMISSIONS, next.autoAcceptPermissions.toSet())
+            }
+            if (next.onboardingCompleted != prev.onboardingCompleted) {
+                editor.putBoolean(KEY_ONBOARDING_COMPLETED, next.onboardingCompleted)
+            }
+            editor.apply()
+        }
     }
 
-    private fun read() = BrowserSettings(
-        autoHideChrome = prefs.getBoolean(KEY_AUTO_HIDE, true),
-        immersiveMode = prefs.getBoolean(KEY_IMMERSIVE, false),
-        chromePosition = prefs.getString(KEY_POSITION, null)
-            ?.let { runCatching { ChromePosition.valueOf(it) }.getOrNull() }
-            ?: ChromePosition.CENTER,
-        handlePositionRatio = prefs.getFloat(KEY_HANDLE_POSITION_RATIO, 0.5f).coerceIn(0f, 1f),
-        dynamicColor = prefs.getBoolean(KEY_DYNAMIC, true),
-        searchEngine = prefs.getString(KEY_SEARCH_ENGINE, null)
-            ?.let { runCatching { SearchEngine.valueOf(it) }.getOrNull() }
-            ?: SearchEngine.KAGI,
-        appTheme = prefs.getString(KEY_APP_THEME, null)
-            ?.let { runCatching { AppTheme.valueOf(it) }.getOrNull() }
-            ?: AppTheme.SYSTEM,
-        webTheme = prefs.getString(KEY_WEB_THEME, null)
-            ?.let { runCatching { WebTheme.valueOf(it) }.getOrNull() }
-            ?: WebTheme.SYSTEM,
-        textZoom = prefs.getInt(KEY_TEXT_ZOOM, 100),
-        chromeTheme = prefs.getString(KEY_CHROME_THEME, null)
-            ?.let { runCatching { ChromeTheme.valueOf(it) }.getOrNull() }
-            ?: if (prefs.getBoolean(KEY_ORIGINAL_M3_CHROME, false)) ChromeTheme.ACRYLIC else ChromeTheme.CLEAR,
-        hideHandle = prefs.getBoolean(KEY_HIDE_HANDLE, false),
-        pullToRefresh = prefs.getBoolean(KEY_PULL_TO_REFRESH, true),
-        canopyDownloads = prefs.getBoolean(KEY_CANOPY_DOWNLOADS, true),
-        autoAcceptAllPermissions = prefs.getBoolean(KEY_AUTO_ACCEPT_ALL_PERMISSIONS, false),
-        autoAcceptPermissions = prefs.getStringSet(KEY_AUTO_ACCEPT_PERMISSIONS, emptySet())?.toSet() ?: emptySet(),
-        onboardingCompleted = prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false),
-    )
+    private fun read(): BrowserSettings {
+        val rawRatio = prefs.getFloat(KEY_HANDLE_POSITION_RATIO, 0.5f)
+        val safeRatio = if (rawRatio.isFinite()) rawRatio.coerceIn(0f, 1f) else 0.5f
+        return BrowserSettings(
+            autoHideChrome = prefs.getBoolean(KEY_AUTO_HIDE, true),
+            immersiveMode = prefs.getBoolean(KEY_IMMERSIVE, false),
+            chromePosition = prefs.getString(KEY_POSITION, null)
+                ?.let { runCatching { ChromePosition.valueOf(it) }.getOrNull() }
+                ?: ChromePosition.CENTER,
+            handlePositionRatio = safeRatio,
+            dynamicColor = prefs.getBoolean(KEY_DYNAMIC, true),
+            searchEngine = prefs.getString(KEY_SEARCH_ENGINE, null)
+                ?.let { runCatching { SearchEngine.valueOf(it) }.getOrNull() }
+                ?: SearchEngine.KAGI,
+            appTheme = prefs.getString(KEY_APP_THEME, null)
+                ?.let { runCatching { AppTheme.valueOf(it) }.getOrNull() }
+                ?: AppTheme.SYSTEM,
+            webTheme = prefs.getString(KEY_WEB_THEME, null)
+                ?.let { runCatching { WebTheme.valueOf(it) }.getOrNull() }
+                ?: WebTheme.SYSTEM,
+            textZoom = prefs.getInt(KEY_TEXT_ZOOM, 100).coerceIn(MIN_TEXT_ZOOM, MAX_TEXT_ZOOM),
+            chromeTheme = prefs.getString(KEY_CHROME_THEME, null)
+                ?.let { runCatching { ChromeTheme.valueOf(it) }.getOrNull() }
+                ?: if (prefs.getBoolean(KEY_ORIGINAL_M3_CHROME, false)) ChromeTheme.MATERIAL else ChromeTheme.CLEAR,
+            hideHandle = prefs.getBoolean(KEY_HIDE_HANDLE, false),
+            pullToRefresh = prefs.getBoolean(KEY_PULL_TO_REFRESH, true),
+            canopyDownloads = prefs.getBoolean(KEY_CANOPY_DOWNLOADS, true),
+            autoAcceptAllPermissions = prefs.getBoolean(KEY_AUTO_ACCEPT_ALL_PERMISSIONS, false),
+            autoAcceptPermissions = prefs.getStringSet(KEY_AUTO_ACCEPT_PERMISSIONS, emptySet())?.toSet() ?: emptySet(),
+            onboardingCompleted = prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false),
+        )
+    }
 
     private companion object {
+        const val MIN_TEXT_ZOOM = 50
+        const val MAX_TEXT_ZOOM = 250
         const val KEY_AUTO_HIDE = "auto_hide"
         const val KEY_IMMERSIVE = "immersive"
         const val KEY_POSITION = "chrome_position"

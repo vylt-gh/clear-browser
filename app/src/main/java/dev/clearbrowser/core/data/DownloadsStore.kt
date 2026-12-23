@@ -36,6 +36,8 @@ class DownloadsStore(
 ) {
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val pollingLock = Any()
+    private val mutationLock = Any()
     private var pollingJob: Job? = null
 
     private val _downloads = MutableStateFlow<List<DownloadItem>>(emptyList())
@@ -52,59 +54,84 @@ class DownloadsStore(
         }
     }
 
+    private fun hasActiveDownloads(items: List<DownloadItem>): Boolean = items.any {
+        it.status == DownloadManager.STATUS_RUNNING ||
+            it.status == DownloadManager.STATUS_PENDING ||
+            it.status == DownloadManager.STATUS_PAUSED
+    }
+
     fun startPolling() {
-        if (pollingJob?.isActive == true) return
-        pollingJob = scope.launch {
-            while (isActive) {
-                refreshInternal()
-                val current = _downloads.value
-                notificationManager.updateNotifications(current)
-                val hasActive = current.any {
-                    it.status == DownloadManager.STATUS_RUNNING || it.status == DownloadManager.STATUS_PENDING
+        synchronized(pollingLock) {
+            if (pollingJob != null) return
+            lateinit var launched: Job
+            launched = scope.launch {
+                try {
+                    while (isActive) {
+                        synchronized(mutationLock) {
+                            if (refreshInternal()) {
+                                notificationManager.updateNotifications(_downloads.value)
+                            }
+                        }
+                        if (!hasActiveDownloads(_downloads.value)) {
+                            synchronized(pollingLock) {
+                                // Only clear if no new download became active during the check.
+                                if (!hasActiveDownloads(_downloads.value)) {
+                                    if (pollingJob === launched) pollingJob = null
+                                    return@launch
+                                }
+                            }
+                        }
+                        delay(600)
+                    }
+                } finally {
+                    synchronized(pollingLock) {
+                        if (pollingJob === launched) {
+                            pollingJob = null
+                        }
+                    }
                 }
-                if (!hasActive) break
-                delay(600)
             }
-            pollingJob = null
+            pollingJob = launched
         }
     }
 
     suspend fun refresh() = withContext(Dispatchers.IO) {
-        refreshInternal()
-        val current = _downloads.value
-        notificationManager.updateNotifications(current)
-        val hasActive = current.any {
-            it.status == DownloadManager.STATUS_RUNNING || it.status == DownloadManager.STATUS_PENDING
+        val current = synchronized(mutationLock) {
+            if (refreshInternal()) {
+                notificationManager.updateNotifications(_downloads.value)
+            }
+            _downloads.value
         }
-        if (hasActive) {
+        if (hasActiveDownloads(current)) {
             startPolling()
         }
     }
 
-    private fun refreshInternal() {
-        val manager = downloadManager ?: return
-        val items = mutableListOf<DownloadItem>()
-        runCatching {
+    private fun refreshInternal(): Boolean {
+        val manager = downloadManager ?: return false
+        val result = runCatching {
+            val items = mutableListOf<DownloadItem>()
             val query = DownloadManager.Query()
-            manager.query(query)?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(DownloadManager.COLUMN_ID)
-                val titleIdx = cursor.getColumnIndex(DownloadManager.COLUMN_TITLE)
-                val mimeIdx = cursor.getColumnIndex(DownloadManager.COLUMN_MEDIA_TYPE)
-                val totalIdx = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-                val currentIdx = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
-                val statusIdx = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
-                val uriIdx = cursor.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
-                val timeIdx = cursor.getColumnIndex(DownloadManager.COLUMN_LAST_MODIFIED_TIMESTAMP)
+            val cursor = manager.query(query) ?: return@runCatching null
+            cursor.use { c ->
+                val idIdx = c.getColumnIndex(DownloadManager.COLUMN_ID)
+                val titleIdx = c.getColumnIndex(DownloadManager.COLUMN_TITLE)
+                val mimeIdx = c.getColumnIndex(DownloadManager.COLUMN_MEDIA_TYPE)
+                val totalIdx = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                val currentIdx = c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                val statusIdx = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                val uriIdx = c.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
+                val timeIdx = c.getColumnIndex(DownloadManager.COLUMN_LAST_MODIFIED_TIMESTAMP)
 
-                while (cursor.moveToNext()) {
-                    val id = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
-                    val title = if (titleIdx >= 0) cursor.getString(titleIdx) else null
-                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
-                    val total = if (totalIdx >= 0) cursor.getLong(totalIdx) else 0L
-                    val current = if (currentIdx >= 0) cursor.getLong(currentIdx) else 0L
-                    val status = if (statusIdx >= 0) cursor.getInt(statusIdx) else DownloadManager.STATUS_SUCCESSFUL
-                    val uri = if (uriIdx >= 0) cursor.getString(uriIdx) else null
-                    val timestamp = if (timeIdx >= 0) cursor.getLong(timeIdx) else 0L
+                while (c.moveToNext()) {
+                    val id = if (idIdx >= 0) c.getLong(idIdx) else -1L
+                    val title = if (titleIdx >= 0) c.getString(titleIdx) else null
+                    val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
+                    val total = if (totalIdx >= 0) c.getLong(totalIdx) else 0L
+                    val current = if (currentIdx >= 0) c.getLong(currentIdx) else 0L
+                    val status = if (statusIdx >= 0) c.getInt(statusIdx) else DownloadManager.STATUS_SUCCESSFUL
+                    val uri = if (uriIdx >= 0) c.getString(uriIdx) else null
+                    val timestamp = if (timeIdx >= 0) c.getLong(timeIdx) else 0L
 
                     if (id != -1L) {
                         val cleanedTitle = title?.ifBlank { null }
@@ -125,17 +152,22 @@ class DownloadsStore(
                     }
                 }
             }
-        }
-        // Most recent first
-        _downloads.value = items.sortedByDescending { it.timestamp }
+            items.sortedByDescending { it.timestamp }
+        }.getOrNull() ?: return false
+        _downloads.value = result
+        return true
     }
 
     suspend fun remove(id: Long) = withContext(Dispatchers.IO) {
-        notificationManager.cancel(id)
-        runCatching {
-            downloadManager?.remove(id)
+        synchronized(mutationLock) {
+            runCatching {
+                downloadManager?.remove(id)
+            }
+            notificationManager.cancel(id)
+            if (refreshInternal()) {
+                notificationManager.updateNotifications(_downloads.value)
+            }
         }
-        refresh()
     }
 
     fun getUriForDownloadedFile(id: Long): Uri? {

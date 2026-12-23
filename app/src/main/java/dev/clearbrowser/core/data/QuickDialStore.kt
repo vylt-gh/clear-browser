@@ -22,6 +22,8 @@ class QuickDialStore internal constructor(private val file: File) {
     private val _items = MutableStateFlow<List<QuickDialItem>>(emptyList())
     val items: StateFlow<List<QuickDialItem>> = _items.asStateFlow()
 
+    private val lock = Any()
+
     init {
         _items.value = readFromDisk()
     }
@@ -30,11 +32,13 @@ class QuickDialStore internal constructor(private val file: File) {
         val url = normalizeQuickDialUrl(rawUrl) ?: return null
         val title = rawTitle.trim().ifBlank { hostLabel(url) }
         val item = QuickDialItem(url = url, title = title)
-        val current = _items.value.toMutableList()
-        current.removeAll { it.url.equals(url, ignoreCase = true) }
-        current.add(item)
-        _items.value = current
-        writeToDisk(current)
+        synchronized(lock) {
+            val current = _items.value.toMutableList()
+            current.removeAll { it.url.equals(url, ignoreCase = true) }
+            current.add(item)
+            _items.value = current
+            writeToDisk(current)
+        }
         return item
     }
 
@@ -42,46 +46,76 @@ class QuickDialStore internal constructor(private val file: File) {
         val newUrl = normalizeQuickDialUrl(newRawUrl) ?: return null
         val newTitle = newRawTitle.trim().ifBlank { hostLabel(newUrl) }
         val item = QuickDialItem(url = newUrl, title = newTitle)
-        val current = _items.value.toMutableList()
-        val index = current.indexOfFirst { it.url == oldUrl }
-        if (index >= 0) {
-            current[index] = item
-        } else {
-            current.add(item)
+        synchronized(lock) {
+            val current = _items.value.toMutableList()
+            val index = current.indexOfFirst { it.url.equals(oldUrl, ignoreCase = true) }
+            if (index >= 0) {
+                current.removeAt(index)
+                current.removeAll { it.url.equals(newUrl, ignoreCase = true) }
+                current.add(index.coerceAtMost(current.size), item)
+            } else {
+                current.removeAll { it.url.equals(newUrl, ignoreCase = true) }
+                current.add(item)
+            }
+            _items.value = current
+            writeToDisk(current)
         }
-        _items.value = current
-        writeToDisk(current)
         return item
     }
 
     fun remove(url: String) {
-        val updated = _items.value.filterNot { it.url == url }
-        _items.value = updated
-        writeToDisk(updated)
+        synchronized(lock) {
+            val updated = _items.value.filterNot { it.url.equals(url, ignoreCase = true) }
+            _items.value = updated
+            writeToDisk(updated)
+        }
     }
 
     private fun normalizeQuickDialUrl(raw: String): String? {
         val trimmed = raw.trim()
-        if (trimmed.isEmpty() || trimmed.contains(' ')) return null
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return null
         val candidate = if (trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true)
         ) {
-            trimmed
+            val scheme = trimmed.substringBefore("://").lowercase()
+            "$scheme://${trimmed.substringAfter("://")}"
         } else {
             "https://$trimmed"
         }
-        val authority = candidate.substringAfter("://").substringBefore('/')
-        if (authority.isBlank() || (!authority.contains('.') && !authority.startsWith("localhost"))) {
+        val authority = candidate.substringAfter("://")
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+        // Reject embedded credentials so plaintext user:pass@ is never persisted.
+        if (authority.contains('@')) return null
+        val host = if (authority.startsWith("[")) {
+            val close = authority.indexOf(']')
+            if (close < 0) return null
+            authority.substring(0, close + 1).lowercase()
+        } else {
+            authority.substringBefore(':').lowercase()
+        }
+        val isIpv6 = host.startsWith("[") && host.endsWith("]") && host.length > 2
+        val isDomain = host.contains('.') && !host.startsWith('.') && !host.endsWith('.') && !host.contains("..")
+        if (host.isBlank() || (!isDomain && !isIpv6 && host != "localhost")) {
             return null
         }
         return candidate
     }
 
     private fun hostLabel(url: String): String {
-        return url.substringAfter("://")
+        val authority = url.substringAfter("://")
             .substringBefore('/')
-            .removePrefix("www.")
-            .ifBlank { url }
+            .substringBefore('?')
+            .substringBefore('#')
+            .substringAfterLast('@')
+        val host = if (authority.startsWith("[")) {
+            val close = authority.indexOf(']')
+            if (close >= 0) authority.substring(0, close + 1) else authority
+        } else {
+            authority.substringBefore(':')
+        }
+        return host.removePrefix("www.").ifBlank { url }
     }
 
     private fun readFromDisk(): List<QuickDialItem> {
@@ -90,9 +124,10 @@ class QuickDialStore internal constructor(private val file: File) {
             val array = JSONArray(text)
             (0 until array.length()).mapNotNull { i ->
                 val obj = array.optJSONObject(i) ?: return@mapNotNull null
-                val url = obj.optString(KEY_URL)
+                val rawUrl = obj.optString(KEY_URL)
+                val normalized = normalizeQuickDialUrl(rawUrl) ?: return@mapNotNull null
                 val title = obj.optString(KEY_TITLE)
-                if (url.isBlank()) null else QuickDialItem(url = url, title = title.ifBlank { hostLabel(url) })
+                QuickDialItem(url = normalized, title = title.ifBlank { hostLabel(normalized) })
             }
         }.getOrDefault(emptyList())
     }

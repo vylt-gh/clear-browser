@@ -1,6 +1,7 @@
 package dev.clearbrowser.core.data
 
 import java.io.File
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -34,5 +35,54 @@ class SitePermissionStoreTest {
 
         store.recordPermission("media.net", "Autoplay media")
         assertTrue(store.hasPermission("media.net", "Autoplay media"))
+    }
+
+    @Test
+    fun singleCameraGrantDoesNotEscalateToCameraAndMicrophone() {
+        val file = File(tempFolder.root, "site_permissions_esc.json")
+        val store = SitePermissionStore(file)
+
+        store.recordPermission("https://video.example.com", "Camera")
+        assertTrue(store.hasPermission("https://video.example.com", "Camera"))
+        assertFalse(store.hasPermission("https://video.example.com", "Camera and Microphone"))
+        assertFalse(store.hasPermission("https://video.example.com", "Microphone"))
+    }
+
+    @Test
+    fun uppercaseSchemesAndDifferentSchemePortsDoNotCollide() {
+        val file = File(tempFolder.root, "site_permissions_scheme.json")
+        val store = SitePermissionStore(file)
+
+        store.recordPermission("HTTPS://good.example.com", "location")
+        assertFalse(store.hasPermission("HTTPS://evil.example.com", "location"))
+        assertFalse(store.hasPermission("http://good.example.com", "location"))
+        assertFalse(store.hasPermission("https://good.example.com:8443", "location"))
+        assertTrue(store.hasPermission("https://good.example.com", "location"))
+
+        // Revoking via normalized form removes the grant
+        store.revoke("https://www.good.example.com", "LOCATION")
+        assertFalse(store.hasPermission("https://good.example.com", "location"))
+    }
+
+    @Test
+    fun emptyHostAndNonHttpSchemesAreIsolatedAndLegacyRevokesWork() {
+        val file = File(tempFolder.root, "site_permissions_r4.json")
+        val store = SitePermissionStore(file)
+
+        store.recordPermission("https://", "location")
+        store.recordPermission("http://:8080", "location")
+        store.recordPermission("https:///path", "location")
+        assertTrue(store.permissions.value.isEmpty())
+
+        store.recordPermission("https://example.com/secret?token=abc", "location")
+        assertEquals("https://example.com:443", store.permissions.value.first().origin)
+        assertFalse(store.hasPermission("wss://example.com", "location"))
+        assertFalse(store.hasPermission("file://example.com", "location"))
+
+        // Legacy host-only grant can still be revoked via scheme+host origin
+        store.recordPermission("legacy.example.com", "camera")
+        assertTrue(store.hasPermission("https://legacy.example.com", "camera"))
+        store.revoke("https://legacy.example.com", "camera")
+        assertFalse(store.hasPermission("https://legacy.example.com", "camera"))
     }
 }

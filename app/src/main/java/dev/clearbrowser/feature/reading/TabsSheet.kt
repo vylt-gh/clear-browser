@@ -51,9 +51,9 @@ import dev.clearbrowser.core.data.extractFaviconHost
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import dev.clearbrowser.R
 
 /**
@@ -163,23 +163,41 @@ private fun TabRow(
     onSelect: () -> Unit,
     onClose: () -> Unit,
 ) {
+    val isBlank = isStartPageUrl(tab.url)
+    val host = if (isBlank || tab.url.startsWith("data:", ignoreCase = true) || !tab.url.contains("://")) {
+        ""
+    } else {
+        val authority = tab.url.substringAfter("://")
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+            .substringAfterLast('@')
+        val rawHost = if (authority.startsWith("[")) {
+            val close = authority.indexOf(']')
+            if (close >= 0) authority.substring(0, close + 1) else authority
+        } else {
+            authority.substringBefore(':')
+        }
+        rawHost.removePrefix("www.")
+    }
     val title = tab.title.ifBlank {
-        tab.url.substringAfter("://").substringBefore('/').ifBlank {
-            stringResource(R.string.tabs_blank)
+        when {
+            isBlank -> stringResource(R.string.tabs_blank)
+            host.isNotBlank() -> host
+            tab.url.startsWith("data:", ignoreCase = true) -> stringResource(R.string.tabs_blank)
+            else -> tab.url.take(60)
         }
     }
-    val host = tab.url.substringAfter("://").substringBefore('/').removePrefix("www.")
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 2.dp)
             .clip(RoundedCornerShape(16.dp))
-            // Filled only for the current tab: a list where every row is a card
-            // has no way left to say which one you are looking at.
             .background(
                 if (active) MaterialTheme.colorScheme.surfaceContainerHighest else Color.Transparent,
             )
+            .semantics { selected = active }
             .clickable(onClick = onSelect)
             .padding(start = 12.dp, end = 4.dp)
             .height(60.dp),
@@ -200,10 +218,13 @@ private fun TabRow(
                         .clip(RoundedCornerShape(6.dp)),
                 )
             } else {
-                val isBlank = isStartPageUrl(tab.url)
-                val initial = (host.firstOrNull() ?: title.firstOrNull() ?: '•')
-                    .uppercaseChar()
-                    .toString()
+                val src = host.ifBlank { title }
+                val initial = if (src.isNotEmpty()) {
+                    val cp = src.codePointAt(0)
+                    String(Character.toChars(Character.toUpperCase(cp)))
+                } else {
+                    "•"
+                }
                 val bgCircleColor = if (isBlank) {
                     MaterialTheme.colorScheme.onSurface
                 } else if (active) {
@@ -344,11 +365,13 @@ fun TabCounter(
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = if (count > 99) "99" else count.toString(),
+            text = if (count > 99) "99+" else count.toString(),
             style = MaterialTheme.typography.labelMedium.copy(
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 12.sp,
             ),
+            maxLines = 1,
+            softWrap = false,
             color = MaterialTheme.colorScheme.onSurface,
         )
     }
