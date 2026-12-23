@@ -44,8 +44,7 @@ Built with Kotlin and Jetpack Compose and powered by Mozilla GeckoView, Clear pr
 
 ---
 
->[!CAUTION]
->This project was fully vibe-coded (coded with AI), I do not know how to make an Android app. Development will generally burst ahead when my Antigravity quota resets, and pause for the few days that it's low. 
+![VIBE-CODED PROJECT](https://github.com/user-attachments/assets/1c8b6895-cbd5-4a23-abf1-683a2427ae5f)
 
 ---
 
