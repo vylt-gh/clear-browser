@@ -845,7 +845,6 @@ class MainActivity : ComponentActivity() {
             onClearHistory = viewModel::clearHistory,
             onCloseLibrary = viewModel::closeLibrary,
             onDesktopSiteChange = viewModel::setDesktopSite,
-            onChromePositionChange = settings::setChromePosition,
             onHandlePositionRatioChange = settings::setHandlePositionRatio,
             onSearchEngineChange = settings::setSearchEngine,
             onAutoHideChange = settings::setAutoHideChrome,

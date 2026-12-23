@@ -120,7 +120,6 @@ fun OnboardingScreen(
     importedBookmarksCount: Int?,
     onSearchEngineChange: (SearchEngine) -> Unit,
     onAppThemeChange: (AppTheme) -> Unit,
-    onChromePositionChange: (ChromePosition) -> Unit = {},
     onChromeThemeChange: (ChromeTheme) -> Unit,
     onHideHandleChange: (Boolean) -> Unit = {},
     onRequestDefaultBrowser: () -> Unit,

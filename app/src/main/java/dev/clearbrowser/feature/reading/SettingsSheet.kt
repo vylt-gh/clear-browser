@@ -102,7 +102,6 @@ fun SettingsSheet(
     state: ReadingUiState,
     desktopSiteEnabled: Boolean,
     onDismiss: () -> Unit,
-    onChromePositionChange: (ChromePosition) -> Unit = {},
     onSearchEngineChange: (SearchEngine) -> Unit,
     onAutoHideChange: (Boolean) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,

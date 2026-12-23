@@ -285,18 +285,6 @@ class ReadingViewModel(
     val state: StateFlow<ReadingUiState> = _state.asStateFlow()
 
     /**
-     * Load progress, kept out of [ReadingUiState] on purpose.
-     *
-     * Progress ticks at up to 100Hz for the whole of every load. In the main
-     * state object that meant every tick recomposed the theme, the status-bar
-     * scrim and the reveal handle -- work proportional to the screen, repeated
-     * continuously, for a one-pixel line. A separate flow lets the progress bar
-     * be the only thing that redraws.
-     */
-    private val progressFlow = MutableStateFlow(0)
-    val progress: StateFlow<Int> = progressFlow.asStateFlow()
-
-    /**
      * Blurred micro-buffer backdrop sampled from the page region directly behind the chrome.
      * Kept out of [ReadingUiState] to avoid triggering full-screen recompositions at 35fps
      * during active scroll.
@@ -687,7 +675,6 @@ class ReadingViewModel(
         strip.select(id)
         ensureActiveEngine()
         scrollIntent.reset()
-        progressFlow.value = 0
         pushActiveTab()
     }
 
@@ -988,11 +975,6 @@ class ReadingViewModel(
     }
 
     fun setImmersive(enabled: Boolean) = settingsStore.setImmersiveMode(enabled)
-
-    /** Persist cookies. Called when backgrounding, which is the only safe time. */
-    fun flushCookies() {
-        engines.values.firstOrNull()?.let { runCatching { it.flushCookies() } }
-    }
 
     fun clearBrowsingData(
         clearHistory: Boolean = true,
@@ -1351,10 +1333,6 @@ class ReadingViewModel(
         dev.clearbrowser.core.engine.ClearGeckoRuntime.uninstallExtension(extensionId)
     }
 
-    fun setOverlay(overlaid: Boolean) {
-        if (overlaid) openMenuPopup() else closeMenuPopup()
-    }
-
     // --------------------------------------------------------- EngineListener
 
     /**
@@ -1468,14 +1446,10 @@ class ReadingViewModel(
             }
             if (!isActive) return
             _state.value = _state.value.copy(loadState = state)
-            if (state == LoadState.COMPLETE) progressFlow.value = 0
         }
 
         override fun onProgressChanged(progress: Int) {
-            if (!isActive) return
-            // Kept out of the state object that drives the theme, so a progress
-            // tick cannot invalidate the colour scheme and the scrim.
-            progressFlow.value = progress.coerceIn(0, 100)
+            // Kept unused; progress UI uses indeterminate state on loadState.
         }
 
         /**
@@ -1585,7 +1559,6 @@ class ReadingViewModel(
                         url = previousUrl,
                         loadState = LoadState.COMPLETE,
                     )
-                    progressFlow.value = 0
                 }
             } else {
                 // This tab was newly opened purely to trigger this download (e.g. window.open / target=_blank).
@@ -1602,7 +1575,6 @@ class ReadingViewModel(
                             title = "",
                             loadState = LoadState.COMPLETE,
                         )
-                        progressFlow.value = 0
                     }
                 }
             }
@@ -2085,11 +2057,6 @@ class ReadingViewModel(
 
     fun revokeSitePermission(origin: String, type: String) {
         sitePermissionStore?.revoke(origin, type)
-        ClearGeckoRuntime.revokePermissionFromHost(origin)
-    }
-
-    fun revokeSitePermissionsForOrigin(origin: String) {
-        sitePermissionStore?.revokeOrigin(origin)
         ClearGeckoRuntime.revokePermissionFromHost(origin)
     }
 

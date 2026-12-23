@@ -6,19 +6,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** Where the chrome sits. Three options, because one is a bet, not a decision. */
-enum class ChromeLayout {
-    /** A single floating pill: back, address, menu. The iOS 26 default. */
-    COMPACT,
-
-    /** Pill on top, a second row of controls beneath. The iOS 18 layout. */
-    SPLIT,
-
-    /** Address at the top, controls at the bottom. For people who want the URL
-     *  in the same place every other Android browser puts it. */
-    TOP,
-}
-
 /**
  * Where the bottom bar sits horizontally.
  *
@@ -63,8 +50,6 @@ data class BrowserSettings(
 
     /** Hide the system status/navigation bars as well as our chrome. */
     val immersiveMode: Boolean = false,
-
-    val chromeLayout: ChromeLayout = ChromeLayout.COMPACT,
 
     /**
      * Horizontal placement of the bottom bar.
@@ -142,8 +127,6 @@ class SettingsStore(context: Context) {
 
     fun setImmersiveMode(enabled: Boolean) = update { it.copy(immersiveMode = enabled) }
 
-    fun setChromeLayout(layout: ChromeLayout) = update { it.copy(chromeLayout = layout) }
-
     fun setChromePosition(position: ChromePosition) =
         update {
             val ratio = when (position) {
@@ -188,16 +171,12 @@ class SettingsStore(context: Context) {
     fun setOnboardingCompleted(completed: Boolean = true) =
         update { it.copy(onboardingCompleted = completed) }
 
-    fun setOriginalMaterial3Chrome(enabled: Boolean) =
-        setChromeTheme(if (enabled) ChromeTheme.MATERIAL else ChromeTheme.CLEAR)
-
     private inline fun update(transform: (BrowserSettings) -> BrowserSettings) {
         val next = transform(_state.value)
         _state.value = next
         prefs.edit()
             .putBoolean(KEY_AUTO_HIDE, next.autoHideChrome)
             .putBoolean(KEY_IMMERSIVE, next.immersiveMode)
-            .putString(KEY_LAYOUT, next.chromeLayout.name)
             .putString(KEY_POSITION, next.chromePosition.name)
             .putFloat(KEY_HANDLE_POSITION_RATIO, next.handlePositionRatio)
             .putBoolean(KEY_DYNAMIC, next.dynamicColor)
@@ -218,9 +197,6 @@ class SettingsStore(context: Context) {
     private fun read() = BrowserSettings(
         autoHideChrome = prefs.getBoolean(KEY_AUTO_HIDE, true),
         immersiveMode = prefs.getBoolean(KEY_IMMERSIVE, false),
-        chromeLayout = prefs.getString(KEY_LAYOUT, null)
-            ?.let { runCatching { ChromeLayout.valueOf(it) }.getOrNull() }
-            ?: ChromeLayout.COMPACT,
         chromePosition = prefs.getString(KEY_POSITION, null)
             ?.let { runCatching { ChromePosition.valueOf(it) }.getOrNull() }
             ?: ChromePosition.CENTER,
@@ -250,7 +226,6 @@ class SettingsStore(context: Context) {
     private companion object {
         const val KEY_AUTO_HIDE = "auto_hide"
         const val KEY_IMMERSIVE = "immersive"
-        const val KEY_LAYOUT = "chrome_layout"
         const val KEY_POSITION = "chrome_position"
         const val KEY_HANDLE_POSITION_RATIO = "handle_position_ratio"
         const val KEY_DYNAMIC = "dynamic_color"
