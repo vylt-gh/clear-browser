@@ -388,8 +388,16 @@ class ReadingViewModel(
     init {
         viewModelScope.launch {
             settingsStore.state.collect { settings ->
+                val themeChanged = _state.value.settings.chromeTheme != settings.chromeTheme
                 _state.value = _state.value.copy(settings = settings)
                 applyTextZoom(settings.textZoom)
+                if (themeChanged) {
+                    if (settings.chromeTheme == dev.clearbrowser.core.data.ChromeTheme.MATERIAL) {
+                        backdropBlurFlow.value = null
+                    } else {
+                        engineForActive()?.sampleChromeBackdrop()
+                    }
+                }
             }
         }
         val promptDelegate = object : ClearGeckoRuntime.ExtensionPromptDelegate {

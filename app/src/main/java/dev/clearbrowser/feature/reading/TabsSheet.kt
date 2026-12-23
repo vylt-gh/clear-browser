@@ -39,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.res.pluralStringResource
@@ -330,6 +331,7 @@ fun TabCounter(
 
     val background = when (chromeTheme) {
         ChromeTheme.CLEAR -> if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.06f)
+        ChromeTheme.LIQUID_GLASS -> if (isDark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.24f)
         ChromeTheme.ACRYLIC -> MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f)
         ChromeTheme.MATERIAL -> MaterialTheme.colorScheme.surfaceContainerHigh
     }
@@ -338,6 +340,24 @@ fun TabCounter(
         ChromeTheme.CLEAR -> BorderStroke(
             1.dp,
             if (isDark) Color.White.copy(alpha = 0.18f) else Color.Black.copy(alpha = 0.12f),
+        )
+        ChromeTheme.LIQUID_GLASS -> BorderStroke(
+            0.9.dp,
+            Brush.linearGradient(
+                if (isDark) {
+                    listOf(
+                        Color.White.copy(alpha = 0.52f),
+                        Color.White.copy(alpha = 0.14f),
+                        Color.White.copy(alpha = 0.34f),
+                    )
+                } else {
+                    listOf(
+                        Color.White.copy(alpha = 0.92f),
+                        Color.Black.copy(alpha = 0.15f),
+                        Color.White.copy(alpha = 0.64f),
+                    )
+                },
+            ),
         )
         ChromeTheme.ACRYLIC -> BorderStroke(
             1.dp,

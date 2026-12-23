@@ -267,16 +267,28 @@ fun ChromeSurface(
 
         val isDark = resolveIsDark(state.settings.appTheme, isSystemInDarkTheme())
         val chromeTheme = state.settings.chromeTheme
-        val blur = if (chromeTheme == ChromeTheme.CLEAR || chromeTheme == ChromeTheme.ACRYLIC) {
-            backdropBlur.collectAsStateWithLifecycle().value
+        val needsBackdrop = chromeTheme == ChromeTheme.CLEAR ||
+            chromeTheme == ChromeTheme.ACRYLIC ||
+            chromeTheme == ChromeTheme.LIQUID_GLASS
+        val blurState = if (needsBackdrop) {
+            backdropBlur.collectAsStateWithLifecycle()
         } else {
-            null
+            remember { mutableStateOf(null) }
         }
+        val liquidShaderState = rememberLiquidGlassShaderState()
+        var isDraggingHandle by remember { mutableStateOf(false) }
+        val liquidPressGlow by animateFloatAsState(
+            targetValue = if (isDraggingHandle) 1f else 0f,
+            label = "liquid-press-glow",
+        )
         val hideOffsetY = if (!handleExisted) lerpDp(HANDLE_SIZE + HANDLE_MARGIN * 3, 0.dp, progress) else 0.dp
         val expandedWidthPx = with(density) { expandedWidth.toPx() }
         val currentOffsetPx = with(density) { currentOffset.toPx() }
         val hideOffsetYPx = with(density) { hideOffsetY.toPx() }
-        val hasBackdrop = blur != null && (chromeTheme == ChromeTheme.CLEAR || chromeTheme == ChromeTheme.ACRYLIC)
+        // Short-circuit ensures LIQUID_GLASS never reads blurState.value in composition;
+        // it reads backdrop exclusively inside drawBehind so 60fps frames don't recompose.
+        val hasBackdrop = (chromeTheme == ChromeTheme.CLEAR || chromeTheme == ChromeTheme.ACRYLIC) &&
+            blurState.value != null
         val (frostedBackground, frostedBorder) = rememberFrostedGlassBrushes(isDark, hasBackdrop)
 
         val colorScheme = MaterialTheme.colorScheme
@@ -365,7 +377,7 @@ fun ChromeSurface(
                         )
                         .clip(CircleShape)
                         .drawBehind {
-                            val b = blur
+                            val b = blurState.value
                             if (b != null && size.height > 0f && expandedWidthPx > 0f) {
                                 drawImage(
                                     image = b,
@@ -377,6 +389,35 @@ fun ChromeSurface(
                         }
                         .background(frostedBackground)
                         .border(BorderStroke(1.dp, frostedBorder), CircleShape)
+                }
+                ChromeTheme.LIQUID_GLASS -> {
+                    Modifier
+                        .width(currentWidth)
+                        .height(HANDLE_SIZE)
+                        .graphicsLayer {
+                            translationX = currentOffset.toPx() * offsetSign
+                            translationY = hideOffsetY.toPx()
+                            if (!handleExisted) {
+                                alpha = (progress * 2f).coerceIn(0f, 1f)
+                            }
+                        }
+                        .shadow(
+                            elevation = if (progress > 0.5f) 16.dp else 8.dp,
+                            shape = CircleShape,
+                            spotColor = if (isDark) Color.Black.copy(alpha = 0.62f) else Color.Black.copy(alpha = 0.22f),
+                            ambientColor = if (isDark) Color.Black.copy(alpha = 0.36f) else Color.Black.copy(alpha = 0.10f),
+                        )
+                        .clip(CircleShape)
+                        .drawLiquidGlassSurface(
+                            shaderState = liquidShaderState,
+                            backdropState = blurState,
+                            isDark = isDark,
+                            cornerRadius = null,
+                            expandedWidthPx = expandedWidthPx,
+                            blurOffsetX = blurOffsetX,
+                            hideOffsetYPx = hideOffsetYPx,
+                            pressGlow = liquidPressGlow,
+                        )
                 }
                 ChromeTheme.ACRYLIC -> {
                     Modifier
@@ -395,7 +436,7 @@ fun ChromeSurface(
                         )
                         .clip(CircleShape)
                         .drawBehind {
-                            val b = blur
+                            val b = blurState.value
                             if (b != null && size.height > 0f && expandedWidthPx > 0f) {
                                 drawImage(
                                     image = b,
@@ -504,7 +545,9 @@ fun ChromeSurface(
                                     val maxDrag = maxOffsetPx - baseOffsetPx
                                     dragOffsetPx = (dragOffsetPx + delta).coerceIn(minDrag, maxDrag)
                                 },
+                                onDragStarted = { isDraggingHandle = true },
                                 onDragStopped = {
+                                    isDraggingHandle = false
                                     val finalOffsetPx = (baseOffsetPx + dragOffsetPx).coerceIn(0f, maxOffsetPx)
                                     val newRatio = if (maxOffsetPx > 0f) (finalOffsetPx / maxOffsetPx).coerceIn(0f, 1f) else 0.5f
                                     dragOffsetPx = 0f
@@ -603,6 +646,8 @@ private fun CompactBar(
             val neutralPillBg = if (isDark) Color(0xFF28282A) else Color(0xFFEAEAEA)
             val addressPillBackground = when (chromeTheme) {
                 ChromeTheme.CLEAR -> if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f)
+                // Unified edge-to-edge liquid glass capsule (iOS 26 Safari style): no inner box competing with the lens
+                ChromeTheme.LIQUID_GLASS -> Color.Transparent
                 ChromeTheme.ACRYLIC -> neutralPillBg.copy(alpha = 0.72f)
                 ChromeTheme.MATERIAL -> neutralPillBg
             }
@@ -611,6 +656,7 @@ private fun CompactBar(
                     0.75.dp,
                     if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.08f),
                 )
+                ChromeTheme.LIQUID_GLASS -> null
                 ChromeTheme.ACRYLIC -> BorderStroke(
                     0.75.dp,
                     MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
@@ -978,8 +1024,9 @@ private fun SuggestionsCard(
     isDark: Boolean = isSystemInDarkTheme(),
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(24.dp)
+    val shape = if (chromeTheme == ChromeTheme.LIQUID_GLASS) RoundedCornerShape(26.dp) else RoundedCornerShape(24.dp)
     val (frostedBackground, frostedBorder) = rememberFrostedGlassBrushes(isDark)
+    val (liquidBackground, liquidBorder) = rememberLiquidGlassSurfaceStyle(isDark)
     val colorScheme = MaterialTheme.colorScheme
     val neutralCardBg = if (isDark) Color(0xFF1E1E1E) else Color(0xFFF3F3F3)
 
@@ -995,6 +1042,18 @@ private fun SuggestionsCard(
                 .clip(shape)
                 .background(frostedBackground)
                 .border(BorderStroke(1.dp, frostedBorder), shape)
+        }
+        ChromeTheme.LIQUID_GLASS -> {
+            modifier
+                .shadow(
+                    elevation = 18.dp,
+                    shape = shape,
+                    spotColor = if (isDark) Color.Black.copy(alpha = 0.65f) else Color.Black.copy(alpha = 0.22f),
+                    ambientColor = if (isDark) Color.Black.copy(alpha = 0.35f) else Color.Black.copy(alpha = 0.10f),
+                )
+                .clip(shape)
+                .background(liquidBackground)
+                .border(liquidBorder, shape)
         }
         ChromeTheme.ACRYLIC -> {
             val acrylicBorder = remember(colorScheme) {
@@ -1029,7 +1088,7 @@ private fun SuggestionsCard(
             itemsIndexed(suggestions) { index, suggestion ->
                 if (index > 0) {
                     HorizontalDivider(
-                        color = if (chromeTheme == ChromeTheme.CLEAR) {
+                        color = if (chromeTheme == ChromeTheme.CLEAR || chromeTheme == ChromeTheme.LIQUID_GLASS) {
                             if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
                         } else {
                             colorScheme.outlineVariant.copy(alpha = 0.25f)

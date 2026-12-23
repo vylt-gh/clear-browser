@@ -458,6 +458,7 @@ class MainActivity : ComponentActivity() {
             command == "chrome_theme" || command == "theme_style" || action == "dev.clearbrowser.ACTION_CHROME_THEME" -> {
                 val themeStr = intent.getStringExtra("theme")?.uppercase()
                 val theme = when (themeStr) {
+                    "LIQUID_GLASS", "LIQUID", "GLASS" -> dev.clearbrowser.core.data.ChromeTheme.LIQUID_GLASS
                     "ACRYLIC" -> dev.clearbrowser.core.data.ChromeTheme.ACRYLIC
                     "MATERIAL", "M3" -> dev.clearbrowser.core.data.ChromeTheme.MATERIAL
                     else -> dev.clearbrowser.core.data.ChromeTheme.CLEAR

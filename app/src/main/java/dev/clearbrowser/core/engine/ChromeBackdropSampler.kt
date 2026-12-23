@@ -2,6 +2,7 @@ package dev.clearbrowser.core.engine
 
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -11,6 +12,7 @@ import android.view.PixelCopy
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import java.lang.ref.WeakReference
@@ -37,14 +39,16 @@ internal object SamplerWorker {
 }
 
 /**
- * Low-overhead backdrop sampler for frosted glass chrome.
+ * Low-overhead backdrop sampler for frosted glass and Liquid Glass chrome.
  *
- * Captures a 96x20 sample of the bottom page region directly from [SurfaceView]
- * via [PixelCopy], runs a 3-pass sliding-window separable box blur with temporal
- * EMA blending on a dedicated background [HandlerThread], and posts the resulting
- * [ImageBitmap] back to the main thread.
+ * - For `CLEAR` / `ACRYLIC`: captures a 96x20 sample and runs a 3-pass sliding-window
+ *   box blur + temporal EMA on a dedicated background [HandlerThread].
+ * - For `LIQUID_GLASS`: captures a crisp 320x64 sample (with symmetric padding around the
+ *   bar region for optical bevel refraction) at ~60fps with zero ghosting so the AGSL
+ *   GPU lens shader can bend and disperse live webpage pixels around the curved rim.
  */
 class ChromeBackdropSampler(
+    private val isLiquidGlass: () -> Boolean = { false },
     private val onBackdropSampled: (ImageBitmap) -> Unit,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -64,16 +68,21 @@ class ChromeBackdropSampler(
     private var lastRootView: WeakReference<View>? = null
     @Volatile
     private var hasHistory = false
-    private val minSampleIntervalMs = 28L // ~35fps pacing during active scroll
+    private var lastLiquidMode = false
 
-    private val sampleWidth = 96
-    private val sampleHeight = 20
+    private val frostedWidth = 96
+    private val frostedHeight = 20
+    private val liquidWidth = 480
+    private val liquidHeight = 96
 
-    private val sampleBmp = Bitmap.createBitmap(sampleWidth, sampleHeight, Bitmap.Config.ARGB_8888)
-    private val blurredBmp = Bitmap.createBitmap(sampleWidth, sampleHeight, Bitmap.Config.ARGB_8888)
-    private val buf1 = IntArray(sampleWidth * sampleHeight)
-    private val buf2 = IntArray(sampleWidth * sampleHeight)
-    private val temporalBuf = IntArray(sampleWidth * sampleHeight)
+    private val surfaceLoc = IntArray(2)
+
+    private val sampleBmp = Bitmap.createBitmap(frostedWidth, frostedHeight, Bitmap.Config.ARGB_8888)
+    private val blurredBmp = Bitmap.createBitmap(frostedWidth, frostedHeight, Bitmap.Config.ARGB_8888)
+    private val liquidSampleBmp = Bitmap.createBitmap(liquidWidth, liquidHeight, Bitmap.Config.ARGB_8888)
+    private val buf1 = IntArray(frostedWidth * frostedHeight)
+    private val buf2 = IntArray(frostedWidth * frostedHeight)
+    private val temporalBuf = IntArray(frostedWidth * frostedHeight)
 
     private var cachedSurfaceView: WeakReference<SurfaceView>? = null
 
@@ -94,6 +103,7 @@ class ChromeBackdropSampler(
             if (!isSampling) {
                 runCatching { sampleBmp.recycle() }
                 runCatching { blurredBmp.recycle() }
+                runCatching { liquidSampleBmp.recycle() }
             }
         }
     }
@@ -102,27 +112,34 @@ class ChromeBackdropSampler(
         if (destroyed || root == null) return
         lastRootView = WeakReference(root)
 
+        val liquidMode = isLiquidGlass()
+        val modeChanged = liquidMode != lastLiquidMode
+        if (modeChanged) {
+            lastLiquidMode = liquidMode
+            hasHistory = false
+        }
+        val minIntervalMs = if (liquidMode) 16L else 28L
+
         val now = SystemClock.uptimeMillis()
         val elapsed = now - lastSampleTime
-        if (!force && elapsed < minSampleIntervalMs) {
+        if (!force && !modeChanged && elapsed < minIntervalMs) {
             if (!hasPendingSample) {
                 hasPendingSample = true
                 mainHandler.postDelayed({
                     hasPendingSample = false
                     sample(lastRootView?.get(), force = true)
-                }, minSampleIntervalMs - elapsed)
+                }, minIntervalMs - elapsed)
             }
             return
         }
 
         if (isSampling) {
-            // Queue one trailing sample so the final resting scroll frame isn't dropped.
-            if (force && !hasPendingSample) {
+            if ((force || modeChanged) && !hasPendingSample) {
                 hasPendingSample = true
                 mainHandler.postDelayed({
                     hasPendingSample = false
                     sample(lastRootView?.get(), force = true)
-                }, minSampleIntervalMs)
+                }, minIntervalMs)
             }
             return
         }
@@ -153,28 +170,69 @@ class ChromeBackdropSampler(
         isSampling = true
         lastSampleTime = now
 
-        val bottom = (height - marginPx).coerceAtMost(height)
-        val top = (bottom - barHeightPx).coerceAtLeast(0)
-        val left = marginPx.coerceIn(0, width)
-        val right = (width - marginPx).coerceIn(left + 1, width)
-        val srcRect = Rect(left, top, right, bottom)
+        val insets = surfaceView.rootWindowInsets
+        val navLeft: Int
+        val navRight: Int
+        val bottomInset: Int
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && insets != null) {
+            val nav = insets.getInsets(WindowInsets.Type.navigationBars())
+            val ime = insets.getInsets(WindowInsets.Type.ime())
+            navLeft = nav.left
+            navRight = nav.right
+            bottomInset = maxOf(nav.bottom, ime.bottom)
+        } else if (insets != null) {
+            @Suppress("DEPRECATION")
+            navLeft = insets.systemWindowInsetLeft
+            @Suppress("DEPRECATION")
+            navRight = insets.systemWindowInsetRight
+            @Suppress("DEPRECATION")
+            bottomInset = insets.systemWindowInsetBottom
+        } else {
+            navLeft = 0
+            navRight = 0
+            bottomInset = 0
+        }
+
+        surfaceView.getLocationInWindow(surfaceLoc)
+        val rootW = surfaceView.rootView?.width?.takeIf { it > 0 } ?: width
+        val rootH = surfaceView.rootView?.height?.takeIf { it > 0 } ?: height
+
+        val padPx = if (liquidMode) (LIQUID_BACKDROP_PAD_DP * density).toInt().coerceAtMost(marginPx) else 0
+        val barBottom = (rootH - bottomInset - marginPx - surfaceLoc[1]).coerceIn(barHeightPx, height)
+        val barTop = (barBottom - barHeightPx).coerceAtLeast(0)
+        val barLeft = (navLeft + marginPx - surfaceLoc[0]).coerceIn(0, (width - 1).coerceAtLeast(0))
+        val barRight = (rootW - navRight - marginPx - surfaceLoc[0]).coerceIn((barLeft + 1).coerceAtMost(width), width)
+
+        val srcRect = Rect(
+            (barLeft - padPx).coerceAtLeast(0),
+            (barTop - padPx).coerceAtLeast(0),
+            (barRight + padPx).coerceAtMost(width),
+            (barBottom + padPx).coerceAtMost(height),
+        )
+
+        val targetBmp = if (liquidMode) liquidSampleBmp else sampleBmp
 
         try {
-            if (sampleBmp.isRecycled) {
+            if (targetBmp.isRecycled) {
                 isSampling = false
                 return
             }
             PixelCopy.request(
                 surfaceView,
                 srcRect,
-                sampleBmp,
+                targetBmp,
                 { result ->
                     try {
                         if (destroyed || reqGen != generation) return@request
-                        if (result == PixelCopy.SUCCESS && !sampleBmp.isRecycled && !blurredBmp.isRecycled) {
-                            applyWideSpreadBlur(sampleBmp, blurredBmp, reqGen)
-                            if (destroyed || reqGen != generation) return@request
-                            val out = Bitmap.createBitmap(blurredBmp)
+                        if (result == PixelCopy.SUCCESS && !targetBmp.isRecycled) {
+                            val out = if (liquidMode) {
+                                Bitmap.createBitmap(targetBmp)
+                            } else {
+                                if (blurredBmp.isRecycled) return@request
+                                applyWideSpreadBlur(targetBmp, blurredBmp, reqGen)
+                                if (destroyed || reqGen != generation) return@request
+                                Bitmap.createBitmap(blurredBmp)
+                            }
                             val imageBitmap = out.asImageBitmap()
                             mainHandler.post {
                                 if (!destroyed && reqGen == generation) {
@@ -185,12 +243,13 @@ class ChromeBackdropSampler(
                             }
                         }
                     } catch (e: Exception) {
-                        Log.w(TAG, "Backdrop blur failed", e)
+                        Log.w(TAG, "Backdrop sample failed", e)
                     } finally {
                         isSampling = false
                         if (destroyed) {
                             runCatching { sampleBmp.recycle() }
                             runCatching { blurredBmp.recycle() }
+                            runCatching { liquidSampleBmp.recycle() }
                         }
                     }
                 },
@@ -206,9 +265,9 @@ class ChromeBackdropSampler(
      * 3-pass separable sliding-window box blur (O(w*h)) with temporal EMA blending.
      */
     private fun applyWideSpreadBlur(src: Bitmap, dst: Bitmap, reqGen: Long) {
-        src.getPixels(buf1, 0, sampleWidth, 0, 0, sampleWidth, sampleHeight)
-        val w = sampleWidth
-        val h = sampleHeight
+        src.getPixels(buf1, 0, frostedWidth, 0, 0, frostedWidth, frostedHeight)
+        val w = frostedWidth
+        val h = frostedHeight
         val rx = 7
         val ry = 4
 
@@ -301,10 +360,11 @@ class ChromeBackdropSampler(
             }
         }
 
-        dst.setPixels(temporalBuf, 0, sampleWidth, 0, 0, sampleWidth, sampleHeight)
+        dst.setPixels(temporalBuf, 0, frostedWidth, 0, 0, frostedWidth, frostedHeight)
     }
 
     companion object {
         private const val TAG = "ChromeBackdropSampler"
+        const val LIQUID_BACKDROP_PAD_DP = 12
     }
 }

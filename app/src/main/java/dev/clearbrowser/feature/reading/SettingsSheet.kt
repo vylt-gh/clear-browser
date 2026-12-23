@@ -215,7 +215,7 @@ fun SettingsSheet(
                             SettingsCategoryRow(
                                 icon = Icons.Rounded.Palette,
                                 title = "Appearance & Chrome",
-                                subtitle = "${settings.chromeTheme.name.lowercase().replaceFirstChar { it.uppercase() }} bar · ${settings.appTheme.name.lowercase().replaceFirstChar { it.uppercase() }} theme · ${settings.textZoom}% zoom",
+                                subtitle = "${chromeThemeLabel(settings.chromeTheme)} bar · ${settings.appTheme.name.lowercase().replaceFirstChar { it.uppercase() }} theme · ${settings.textZoom}% zoom",
                                 onClick = { currentPage = SettingsPage.APPEARANCE },
                             )
                             SettingsCategoryRow(
@@ -731,7 +731,86 @@ private fun SearchEngineControl(
 
 
 
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun chromeThemeLabel(theme: ChromeTheme): String = when (theme) {
+    ChromeTheme.CLEAR -> stringResource(R.string.chrome_theme_clear)
+    ChromeTheme.LIQUID_GLASS -> stringResource(R.string.chrome_theme_liquid_glass)
+    ChromeTheme.ACRYLIC -> stringResource(R.string.chrome_theme_acrylic)
+    ChromeTheme.MATERIAL -> stringResource(R.string.chrome_theme_material)
+}
+
+@Composable
+internal fun ChromeThemeSelectorGrid(
+    selected: ChromeTheme,
+    onSelect: (ChromeTheme) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val rows = remember { ChromeTheme.entries.chunked(2) }
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        rows.forEach { rowThemes ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                rowThemes.forEach { theme ->
+                    val isSelected = selected == theme
+                    Surface(
+                        onClick = { onSelect(theme) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        border = BorderStroke(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                            },
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier
+                                        .padding(end = 6.dp)
+                                        .size(16.dp),
+                                )
+                            }
+                            Text(
+                                text = chromeThemeLabel(theme),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ChromeThemeControl(
     selected: ChromeTheme,
@@ -748,32 +827,11 @@ private fun ChromeThemeControl(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        SingleChoiceSegmentedButtonRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 10.dp),
-        ) {
-            ChromeTheme.entries.forEachIndexed { index, theme ->
-                SegmentedButton(
-                    selected = selected == theme,
-                    onClick = { onSelect(theme) },
-                    shape = SegmentedButtonDefaults.itemShape(
-                        index = index,
-                        count = ChromeTheme.entries.size,
-                    ),
-                    icon = {},
-                    label = {
-                        Text(
-                            text = when (theme) {
-                                ChromeTheme.CLEAR -> stringResource(R.string.chrome_theme_clear)
-                                ChromeTheme.ACRYLIC -> stringResource(R.string.chrome_theme_acrylic)
-                                ChromeTheme.MATERIAL -> stringResource(R.string.chrome_theme_material)
-                            },
-                        )
-                    },
-                )
-            }
-        }
+        ChromeThemeSelectorGrid(
+            selected = selected,
+            onSelect = onSelect,
+            modifier = Modifier.padding(top = 10.dp),
+        )
     }
 }
 

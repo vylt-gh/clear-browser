@@ -11,6 +11,12 @@ enum class ChromeTheme {
     CLEAR,
 
     /**
+     * Apple iOS 26-inspired Liquid Glass optical lens with live edge refraction,
+     * chromatic dispersion, crystal vibrancy, and directional Fresnel rim highlights.
+     */
+    LIQUID_GLASS,
+
+    /**
      * Translucent acrylic surfaces with subtle vertical gradients and borders.
      */
     ACRYLIC,

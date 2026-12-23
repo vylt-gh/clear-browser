@@ -60,6 +60,9 @@ class BrowserSettingsTest {
 
     @Test
     fun customChromeThemeIsRetained() {
+        val liquid = BrowserSettings(chromeTheme = ChromeTheme.LIQUID_GLASS)
+        assertEquals(ChromeTheme.LIQUID_GLASS, liquid.chromeTheme)
+
         val acrylic = BrowserSettings(chromeTheme = ChromeTheme.ACRYLIC)
         assertEquals(ChromeTheme.ACRYLIC, acrylic.chromeTheme)
 
@@ -70,8 +73,11 @@ class BrowserSettingsTest {
     @Test
     fun chromeThemeEntriesAreAllDistinct() {
         val themes = ChromeTheme.entries.toSet()
-        assertEquals(3, themes.size)
-        assertEquals(setOf(ChromeTheme.CLEAR, ChromeTheme.ACRYLIC, ChromeTheme.MATERIAL), themes)
+        assertEquals(4, themes.size)
+        assertEquals(
+            setOf(ChromeTheme.CLEAR, ChromeTheme.LIQUID_GLASS, ChromeTheme.ACRYLIC, ChromeTheme.MATERIAL),
+            themes,
+        )
     }
 
     @Test

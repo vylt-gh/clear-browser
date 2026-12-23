@@ -68,7 +68,9 @@ class GeckoViewEngine(
     private val topBarSampler = TopBarSampler { color, isLight ->
         listener.onTopBarColorSampled(color, isLight)
     }
-    private val chromeBackdropSampler = ChromeBackdropSampler { bitmap ->
+    private val chromeBackdropSampler = ChromeBackdropSampler(
+        isLiquidGlass = { settingsStore.state.value.chromeTheme == dev.clearbrowser.core.data.ChromeTheme.LIQUID_GLASS },
+    ) { bitmap ->
         listener.onBackdropBlurSampled(bitmap)
     }
 

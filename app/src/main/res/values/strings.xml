@@ -89,6 +89,7 @@
     <string name="menu_chrome_theme">Chrome theme</string>
     <string name="menu_chrome_theme_subtitle">Visual styling of the navigation bar</string>
     <string name="chrome_theme_clear">Clear</string>
+    <string name="chrome_theme_liquid_glass">Liquid Glass</string>
     <string name="chrome_theme_acrylic">Acrylic</string>
     <string name="chrome_theme_material">Material</string>
 

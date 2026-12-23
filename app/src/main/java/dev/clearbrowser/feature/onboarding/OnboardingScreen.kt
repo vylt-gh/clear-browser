@@ -108,7 +108,9 @@ import dev.clearbrowser.core.data.ChromeTheme
 import dev.clearbrowser.core.data.SearchEngine
 import dev.clearbrowser.core.theme.chromeMorphSpring
 import dev.clearbrowser.core.theme.lerpDp
+import dev.clearbrowser.feature.reading.ChromeThemeSelectorGrid
 import dev.clearbrowser.feature.reading.rememberFrostedGlassBrushes
+import dev.clearbrowser.feature.reading.rememberLiquidGlassSurfaceStyle
 import dev.clearbrowser.feature.reading.resolveIsDark
 import kotlinx.coroutines.launch
 
@@ -469,26 +471,10 @@ private fun AppearancePage(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(bottom = 10.dp),
         )
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-            ChromeTheme.entries.forEachIndexed { index, theme ->
-                SegmentedButton(
-                    selected = chromeTheme == theme,
-                    onClick = { onChromeThemeChange(theme) },
-                    shape = SegmentedButtonDefaults.itemShape(index = index, count = ChromeTheme.entries.size),
-                    icon = {},
-                    label = {
-                        Text(
-                            text = when (theme) {
-                                ChromeTheme.CLEAR -> stringResource(R.string.chrome_theme_clear)
-                                ChromeTheme.ACRYLIC -> stringResource(R.string.chrome_theme_acrylic)
-                                ChromeTheme.MATERIAL -> stringResource(R.string.chrome_theme_material)
-                            },
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    },
-                )
-            }
-        }
+        ChromeThemeSelectorGrid(
+            selected = chromeTheme,
+            onSelect = onChromeThemeChange,
+        )
 
         Spacer(modifier = Modifier.height(14.dp))
 
@@ -577,6 +563,7 @@ private fun DummyChromePreview(
     )
 
     val (frostedBackground, frostedBorder) = rememberFrostedGlassBrushes(isDark)
+    val (liquidBackground, liquidBorder) = rememberLiquidGlassSurfaceStyle(isDark)
     val acrylicBackground = remember(colorScheme) {
         Brush.verticalGradient(
             listOf(
@@ -716,6 +703,16 @@ private fun DummyChromePreview(
                     .clip(CircleShape)
                     .background(frostedBackground)
                     .border(BorderStroke(1.dp, frostedBorder), CircleShape)
+                ChromeTheme.LIQUID_GLASS -> Modifier
+                    .shadow(
+                        elevation = if (progress > 0.5f) 12.dp else 6.dp,
+                        shape = CircleShape,
+                        spotColor = if (isDark) Color.Black.copy(alpha = 0.62f) else Color.Black.copy(alpha = 0.22f),
+                        ambientColor = if (isDark) Color.Black.copy(alpha = 0.35f) else Color.Black.copy(alpha = 0.10f),
+                    )
+                    .clip(CircleShape)
+                    .background(liquidBackground)
+                    .border(liquidBorder, CircleShape)
                 ChromeTheme.ACRYLIC -> Modifier
                     .shadow(
                         elevation = if (progress > 0.5f) 6.dp else 2.dp,
@@ -772,11 +769,13 @@ private fun DummyChromePreview(
                             // Address pill
                             val addressPillBg = when (chromeTheme) {
                                 ChromeTheme.CLEAR -> if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f)
+                                ChromeTheme.LIQUID_GLASS -> Color.Transparent
                                 ChromeTheme.ACRYLIC -> colorScheme.surfaceContainerHigh.copy(alpha = 0.72f)
                                 ChromeTheme.MATERIAL -> colorScheme.surfaceContainerHigh
                             }
                             val addressPillBorder = when (chromeTheme) {
                                 ChromeTheme.CLEAR -> BorderStroke(0.75.dp, if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.08f))
+                                ChromeTheme.LIQUID_GLASS -> null
                                 ChromeTheme.ACRYLIC -> BorderStroke(0.75.dp, colorScheme.outlineVariant.copy(alpha = 0.25f))
                                 ChromeTheme.MATERIAL -> null
                             }
@@ -820,6 +819,7 @@ private fun DummyChromePreview(
                                     .background(
                                         when (chromeTheme) {
                                             ChromeTheme.CLEAR -> if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.06f)
+                                            ChromeTheme.LIQUID_GLASS -> if (isDark) Color.White.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.38f)
                                             ChromeTheme.ACRYLIC -> colorScheme.surfaceContainerHighest.copy(alpha = 0.85f)
                                             ChromeTheme.MATERIAL -> colorScheme.surfaceContainerHighest
                                         }

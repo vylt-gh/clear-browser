@@ -1,6 +1,7 @@
 package dev.clearbrowser.feature.reading
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -43,6 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -304,6 +306,9 @@ internal fun PopupSurface(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val (liquidBackground, liquidBorder) = rememberLiquidGlassSurfaceStyle(isDark)
+
     val shape = when (chromeTheme) {
         ChromeTheme.CLEAR -> BubbleShape(
             cornerRadius = 16.dp,
@@ -311,17 +316,20 @@ internal fun PopupSurface(
             arrowHeight = 10.dp,
             arrowOffsetFromRight = BUBBLE_ARROW_OFFSET_FROM_RIGHT,
         )
+        ChromeTheme.LIQUID_GLASS -> RoundedCornerShape(24.dp)
         ChromeTheme.ACRYLIC, ChromeTheme.MATERIAL -> RoundedCornerShape(16.dp)
     }
 
     val elevation = when (chromeTheme) {
         ChromeTheme.CLEAR -> 10.dp
+        ChromeTheme.LIQUID_GLASS -> 16.dp
         ChromeTheme.ACRYLIC -> 8.dp
         ChromeTheme.MATERIAL -> 6.dp
     }
 
     val spotColor = when (chromeTheme) {
         ChromeTheme.CLEAR -> Color.Black.copy(alpha = 0.45f)
+        ChromeTheme.LIQUID_GLASS -> if (isDark) Color.Black.copy(alpha = 0.60f) else Color.Black.copy(alpha = 0.22f)
         ChromeTheme.ACRYLIC -> Color.Black.copy(alpha = 0.25f)
         ChromeTheme.MATERIAL -> Color.Black.copy(alpha = 0.20f)
     }
@@ -329,6 +337,7 @@ internal fun PopupSurface(
     val borderStroke = when (chromeTheme) {
         ChromeTheme.CLEAR, ChromeTheme.ACRYLIC ->
             BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+        ChromeTheme.LIQUID_GLASS -> liquidBorder
         ChromeTheme.MATERIAL ->
             BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
     }
@@ -346,10 +355,21 @@ internal fun PopupSurface(
                 shape = shape,
                 spotColor = spotColor,
             )
+            .then(
+                if (chromeTheme == ChromeTheme.LIQUID_GLASS) {
+                    Modifier.clip(shape).background(liquidBackground)
+                } else {
+                    Modifier
+                },
+            )
             .border(borderStroke, shape),
         shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = if (chromeTheme == ChromeTheme.MATERIAL) 3.dp else 8.dp,
+        color = if (chromeTheme == ChromeTheme.LIQUID_GLASS) Color.Transparent else MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = when (chromeTheme) {
+            ChromeTheme.LIQUID_GLASS -> 0.dp
+            ChromeTheme.MATERIAL -> 3.dp
+            else -> 8.dp
+        },
     ) {
         Column(
             modifier = Modifier
