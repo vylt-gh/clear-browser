@@ -33,13 +33,58 @@ class GeckoViewEngine(
     private val runtime: GeckoRuntime = ClearGeckoRuntime.get(context),
     private val settingsStore: dev.clearbrowser.core.data.SettingsStore = dev.clearbrowser.core.data.SettingsStore(context),
     private val sitePermissionStore: dev.clearbrowser.core.data.SitePermissionStore = dev.clearbrowser.core.data.SitePermissionStore.forContext(context),
-) : Engine {
+) : Engine, ClearGeckoRuntime.ExtensionPopupHost {
 
     private var findGeneration: Long = 0L
     @Volatile
     private var pendingScrollUpdate: GeckoSession.ScrollPositionUpdate? = null
-    private var scrollDispatchScheduled = false
+    private val scrollDispatchScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var destroyed = false
+    private var isFullScreen = false
+    private var hostResumed = true
+    private var liveLoopActive = false
     private val samplerHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val choreographer = android.view.Choreographer.getInstance()
+    private val liveFrameCallback = object : android.view.Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!shouldRunLiveSampling()) {
+                liveLoopActive = false
+                return
+            }
+            sampleBackdrop(force = false)
+            choreographer.postFrameCallback(this)
+        }
+    }
+
+    private fun isLiquidGlass(): Boolean =
+        settingsStore.state.value.chromeTheme == dev.clearbrowser.core.data.ChromeTheme.LIQUID_GLASS
+
+    private fun isMaterialChrome(): Boolean =
+        settingsStore.state.value.chromeTheme == dev.clearbrowser.core.data.ChromeTheme.MATERIAL
+
+    private fun shouldRunLiveSampling(): Boolean =
+        !destroyed &&
+            active &&
+            hostResumed &&
+            container != null &&
+            !isFullScreen &&
+            !isOnBlankDocument() &&
+            isLiquidGlass() &&
+            geckoView.isAttachedToWindow &&
+            geckoView.windowVisibility == android.view.View.VISIBLE &&
+            (activeChromeBounds != null || activeSuggestionsBounds != null)
+
+    private fun syncLiveSamplingLoop() {
+        val want = shouldRunLiveSampling()
+        if (want && !liveLoopActive) {
+            liveLoopActive = true
+            choreographer.postFrameCallback(liveFrameCallback)
+        } else if (!want && liveLoopActive) {
+            liveLoopActive = false
+            choreographer.removeFrameCallback(liveFrameCallback)
+        }
+    }
 
     private val geckoView = GeckoView(context).apply {
         val allowAutofill = !profile.isIncognito
@@ -69,10 +114,17 @@ class GeckoViewEngine(
         listener.onTopBarColorSampled(color, isLight)
     }
     private val chromeBackdropSampler = ChromeBackdropSampler(
-        isLiquidGlass = { settingsStore.state.value.chromeTheme == dev.clearbrowser.core.data.ChromeTheme.LIQUID_GLASS },
-    ) { bitmap ->
-        listener.onBackdropBlurSampled(bitmap)
+        isLiquidGlass = ::isLiquidGlass,
+    ) { sample ->
+        listener.onBackdropBlurSampled(sample)
     }
+    private val suggestionsBackdropSampler = RegionBackdropSampler(
+        isLiquidGlass = ::isLiquidGlass,
+    ) { sample ->
+        listener.onSuggestionsBackdropSampled(sample)
+    }
+    private var activeSuggestionsBounds: RectF? = null
+    private var activeChromeBounds: RectF? = null
 
     private val contextId: String? = if (profile.isIncognito) {
         "private_${java.util.UUID.randomUUID()}"
@@ -148,6 +200,11 @@ class GeckoViewEngine(
         }
     }
 
+    override fun openExtensionPopupSession(extension: WebExtension): GeckoResult<GeckoSession>? {
+        if (destroyed || !session.isOpen) return null
+        return createAndNotifyPopupSession(extension)
+    }
+
     private fun createAndNotifyPopupSession(extension: WebExtension): GeckoResult<GeckoSession> {
         val popupSettings = GeckoSessionSettings.Builder()
             .usePrivateMode(session.settings.usePrivateMode)
@@ -193,6 +250,7 @@ class GeckoViewEngine(
                 hasUserGesture: Boolean,
             ) {
                 currentUrlString = url
+                syncLiveSamplingLoop()
                 listener.onUrlChanged(url.orEmpty())
             }
 
@@ -259,6 +317,10 @@ class GeckoViewEngine(
                 currentScrollYPos = 0
                 topBarSampler.reset()
                 chromeBackdropSampler.reset()
+                suggestionsBackdropSampler.reset()
+                listener.onBackdropBlurSampled(null)
+                listener.onSuggestionsBackdropSampled(null)
+                syncLiveSamplingLoop()
                 listener.onUrlChanged(url)
                 listener.onLoadStateChanged(LoadState.LOADING)
             }
@@ -266,8 +328,11 @@ class GeckoViewEngine(
             override fun onPageStop(session: GeckoSession, success: Boolean) {
                 listener.onLoadStateChanged(LoadState.COMPLETE)
                 samplerHandler.postDelayed({
+                    if (destroyed) return@postDelayed
                     topBarSampler.sample(geckoView, currentUrlString, force = true)
                     sampleBackdrop()
+                    suggestionsBackdropSampler.prewarm()
+                    syncLiveSamplingLoop()
                 }, 200)
             }
 
@@ -301,15 +366,20 @@ class GeckoViewEngine(
             override fun onFirstContentfulPaint(session: GeckoSession) {
                 topBarSampler.sample(geckoView, currentUrlString)
                 sampleBackdrop()
+                syncLiveSamplingLoop()
                 samplerHandler.postDelayed({
+                    if (destroyed) return@postDelayed
                     topBarSampler.sample(geckoView, currentUrlString)
                     sampleBackdrop()
+                    syncLiveSamplingLoop()
                 }, 250)
             }
 
             override fun onFullScreen(session: GeckoSession, fullScreen: Boolean) {
+                isFullScreen = fullScreen
+                syncLiveSamplingLoop()
                 mainHandler.post {
-                    listener.onFullScreenChanged(fullScreen)
+                    if (!destroyed) listener.onFullScreenChanged(fullScreen)
                 }
             }
 
@@ -381,10 +451,10 @@ class GeckoViewEngine(
         session.compositorScrollDelegate = object : GeckoSession.CompositorScrollDelegate {
             override fun onScrollChanged(session: GeckoSession, update: GeckoSession.ScrollPositionUpdate) {
                 pendingScrollUpdate = update
-                if (scrollDispatchScheduled) return
-                scrollDispatchScheduled = true
+                if (!scrollDispatchScheduled.compareAndSet(false, true)) return
                 mainHandler.post {
-                    scrollDispatchScheduled = false
+                    scrollDispatchScheduled.set(false)
+                    if (destroyed) return@post
                     val latest = pendingScrollUpdate ?: return@post
                     pendingScrollUpdate = null
                     val scrollY = (latest.scrollY * latest.zoom).toInt().coerceAtLeast(0)
@@ -398,7 +468,9 @@ class GeckoViewEngine(
                         canScrollDown = canDown,
                         userTouchActive = isUser,
                     )
-                    sampleBackdrop()
+                    if (!liveLoopActive) {
+                        sampleBackdrop()
+                    }
                 }
             }
         }
@@ -692,6 +764,19 @@ class GeckoViewEngine(
 
     override fun reserveChromeBounds(bounds: RectF?) {
         container?.reserve(bounds)
+        val prev = activeChromeBounds
+        if (bounds == null) {
+            activeChromeBounds = null
+        } else if (prev != null) {
+            prev.set(bounds)
+        } else {
+            activeChromeBounds = RectF(bounds)
+        }
+        syncLiveSamplingLoop()
+        if (isMaterialChrome()) return
+        if (bounds != null && active && !isOnBlankDocument() && !liveLoopActive && activeSuggestionsBounds == null) {
+            chromeBackdropSampler.sample(geckoView, force = false, barBoundsInWindow = bounds)
+        }
     }
 
     override fun attach(parent: ViewGroup) {
@@ -701,7 +786,10 @@ class GeckoViewEngine(
                 userTouchActive = touching
             }
         }
-        if (geckoView.parent === parent) return
+        if (geckoView.parent === parent) {
+            syncLiveSamplingLoop()
+            return
+        }
         (geckoView.parent as? ViewGroup)?.removeView(geckoView)
         parent.addView(
             geckoView,
@@ -720,18 +808,27 @@ class GeckoViewEngine(
         if (session.isOpen) {
             geckoView.setSession(session)
             if (active) {
+                ClearGeckoRuntime.setActivePopupHost(this)
                 runtime.webExtensionController.setTabActive(session, true)
             }
         }
+        syncLiveSamplingLoop()
         samplerHandler.postDelayed({
+            if (destroyed) return@postDelayed
             topBarSampler.sample(geckoView, currentUrlString)
             sampleBackdrop()
+            syncLiveSamplingLoop()
         }, 200)
     }
 
     override fun detach() {
         // Cancel only delayed sampling runnables — never wipe in-flight permission/popup/dialog posts.
         samplerHandler.removeCallbacksAndMessages(null)
+        liveLoopActive = false
+        choreographer.removeFrameCallback(liveFrameCallback)
+        chromeBackdropSampler.reset()
+        suggestionsBackdropSampler.reset()
+        ClearGeckoRuntime.clearActivePopupHost(this)
         if (session.isOpen) {
             runtime.webExtensionController.setTabActive(session, false)
         }
@@ -892,17 +989,28 @@ class GeckoViewEngine(
     override fun setActive(active: Boolean) {
         if (this.active == active) return
         this.active = active
+        if (active) {
+            ClearGeckoRuntime.setActivePopupHost(this)
+        } else {
+            ClearGeckoRuntime.clearActivePopupHost(this)
+        }
         if (session.isOpen) {
             session.setActive(active)
             runtime.webExtensionController.setTabActive(session, active)
         }
+        syncLiveSamplingLoop()
     }
 
     override fun destroy() {
+        destroyed = true
         active = false
+        ClearGeckoRuntime.clearActivePopupHost(this)
+        liveLoopActive = false
+        choreographer.removeFrameCallback(liveFrameCallback)
         samplerHandler.removeCallbacksAndMessages(null)
         topBarSampler.reset()
         chromeBackdropSampler.destroy()
+        suggestionsBackdropSampler.destroy()
         extensionActions.clear()
         container?.onUserTouchChanged = null
         container = null
@@ -968,10 +1076,11 @@ class GeckoViewEngine(
 
     override fun triggerExtensionAction(extensionId: String) {
         if (!session.isOpen) return
+        ClearGeckoRuntime.setActivePopupHost(this)
         if (active) {
             runtime.webExtensionController.setTabActive(session, true)
         }
-        val action = extensionActions[extensionId]
+        val action = extensionActions[extensionId] ?: ClearGeckoRuntime.getGlobalAction(extensionId)
         if (action != null) {
             action.click()
         } else {
@@ -1002,30 +1111,58 @@ class GeckoViewEngine(
         }
     }
 
-    override fun sampleChromeBackdrop() {
-        sampleBackdrop(force = true)
+    override fun setHostResumed(resumed: Boolean) {
+        hostResumed = resumed
+        syncLiveSamplingLoop()
     }
 
-    /**
-     * Ask for a blurred sample of the page behind the chrome.
-     *
-     * ## Why the blank document is never sampled
-     *
-     * The sample is taken from the engine's own surface, which is what the
-     * chrome sits on top of. When the engine has no page, that surface holds
-     * its blank document: white, by default, and never anything the user is
-     * looking at.
-     *
-     * On a cold boot that is exactly what the surface holds -- the browser's
-     * new tab page is drawn over it, but the sample is taken from underneath
-     * the overlay -- so the chrome would frost itself with white on the one
-     * screen where it is most visible. Skipping the sample leaves the chrome
-     * with its own colour, which is what it draws over the new tab page
-     * anyway.
-     */
+    override fun syncBackdropSampling() {
+        syncLiveSamplingLoop()
+    }
+
+    override fun sampleChromeBackdrop() {
+        sampleBackdrop(force = true)
+        syncLiveSamplingLoop()
+    }
+
+    override fun sampleSuggestionsBackdrop(boundsInWindow: RectF?) {
+        val current = activeSuggestionsBounds
+        if (boundsInWindow == null) {
+            activeSuggestionsBounds = null
+            suggestionsBackdropSampler.reset()
+            listener.onSuggestionsBackdropSampled(null)
+            syncLiveSamplingLoop()
+            return
+        }
+        if (current != null) {
+            current.set(boundsInWindow)
+        } else {
+            activeSuggestionsBounds = RectF(boundsInWindow)
+        }
+        syncLiveSamplingLoop()
+        if (isMaterialChrome() || isOnBlankDocument()) return
+        suggestionsBackdropSampler.sample(geckoView, boundsInWindow, force = false)
+    }
+
     private fun sampleBackdrop(force: Boolean = false) {
-        if (isOnBlankDocument()) return
-        chromeBackdropSampler.sample(geckoView, force)
+        if (destroyed ||
+            !active ||
+            !hostResumed ||
+            container == null ||
+            isFullScreen ||
+            isMaterialChrome() ||
+            isOnBlankDocument() ||
+            (activeChromeBounds == null && activeSuggestionsBounds == null)
+        ) {
+            return
+        }
+        val regionBounds = activeSuggestionsBounds
+        if (regionBounds != null) {
+            // Skip redundant bar PixelCopy while a region overlay covers the bar.
+            suggestionsBackdropSampler.sample(geckoView, regionBounds, force)
+        } else {
+            chromeBackdropSampler.sample(geckoView, force, barBoundsInWindow = activeChromeBounds)
+        }
     }
 
     /**

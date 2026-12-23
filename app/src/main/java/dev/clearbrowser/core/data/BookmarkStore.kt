@@ -52,6 +52,7 @@ class BookmarkStore internal constructor(private val file: File) {
     /** Save the page, or remove it when it is already saved. */
     fun toggle(url: String, title: String, atMillis: Long = System.currentTimeMillis()) {
         synchronized(lock) {
+            if (normalizeWebUrl(url) == null) return
             list.toggle(url, title, atMillis)
             publish()
         }
@@ -62,13 +63,15 @@ class BookmarkStore internal constructor(private val file: File) {
 
     fun remove(url: String) {
         synchronized(lock) {
+            val prevSize = list.entries.size
             list.remove(url)
-            publish()
+            if (list.entries.size != prevSize) publish()
         }
     }
 
     fun clear() {
         synchronized(lock) {
+            if (list.entries.isEmpty()) return
             list.clear()
             publish()
         }

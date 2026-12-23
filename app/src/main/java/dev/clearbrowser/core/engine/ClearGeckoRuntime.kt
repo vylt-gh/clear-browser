@@ -10,6 +10,7 @@ import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
+import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebExtensionController
 
@@ -45,6 +46,71 @@ object ClearGeckoRuntime {
     val installedExtensions: StateFlow<List<ExtensionInfo>> = _installedExtensions.asStateFlow()
 
     private val registeredExtensions = java.util.concurrent.ConcurrentHashMap<String, WebExtension>()
+    private val globalExtensionActions = java.util.concurrent.ConcurrentHashMap<String, WebExtension.Action>()
+
+    /**
+     * Leak-free host bridge for global `WebExtension.ActionDelegate` popup callbacks.
+     * Held via [java.lang.ref.WeakReference] so destroyed engines/activities are never retained.
+     */
+    internal interface ExtensionPopupHost {
+        fun openExtensionPopupSession(extension: WebExtension): GeckoResult<GeckoSession>?
+    }
+
+    @Volatile
+    private var activePopupHost: java.lang.ref.WeakReference<ExtensionPopupHost>? = null
+
+    internal fun setActivePopupHost(host: ExtensionPopupHost) {
+        activePopupHost = java.lang.ref.WeakReference(host)
+    }
+
+    internal fun clearActivePopupHost(host: ExtensionPopupHost) {
+        if (activePopupHost?.get() === host) {
+            activePopupHost = null
+        }
+    }
+
+    internal fun getGlobalAction(extensionId: String): WebExtension.Action? =
+        globalExtensionActions[extensionId]
+
+    private val globalActionDelegate = object : WebExtension.ActionDelegate {
+        override fun onBrowserAction(
+            extension: WebExtension,
+            session: GeckoSession?,
+            action: WebExtension.Action,
+        ) {
+            if (session == null) {
+                globalExtensionActions[extension.id] = action
+            }
+        }
+
+        override fun onPageAction(
+            extension: WebExtension,
+            session: GeckoSession?,
+            action: WebExtension.Action,
+        ) {
+            if (session == null) {
+                globalExtensionActions[extension.id] = action
+            }
+        }
+
+        override fun onOpenPopup(
+            extension: WebExtension,
+            action: WebExtension.Action,
+        ): GeckoResult<GeckoSession>? =
+            activePopupHost?.get()?.openExtensionPopupSession(extension)
+
+        override fun onTogglePopup(
+            extension: WebExtension,
+            action: WebExtension.Action,
+        ): GeckoResult<GeckoSession>? =
+            onOpenPopup(extension, action)
+    }
+
+    private fun attachGlobalActionDelegate(ext: WebExtension) {
+        // GeckoView delivers default browser/page actions and popup callbacks on the
+        // extension-level delegate; routing through a WeakReference avoids leaking tabs.
+        ext.setActionDelegate(globalActionDelegate)
+    }
 
     interface ExtensionPromptDelegate {
         fun onInstallPrompt(
@@ -97,6 +163,7 @@ object ClearGeckoRuntime {
                 val items = list?.map { ext ->
                     activeIds.add(ext.id)
                     registeredExtensions[ext.id] = ext
+                    attachGlobalActionDelegate(ext)
                     val optionsUrl = ext.metaData.optionsPageUrl
                         ?: if (ext.id == UBLOCK_ID) resolveUBlockOptionsUrl(ext) else null
 
@@ -116,6 +183,7 @@ object ClearGeckoRuntime {
                     uBlockOptionsUrl = null
                 }
                 registeredExtensions.keys.retainAll(activeIds)
+                globalExtensionActions.keys.retainAll(activeIds)
                 if (UBLOCK_ID !in activeIds) {
                     uBlockExtension = null
                     uBlockOptionsUrl = null
@@ -150,9 +218,17 @@ object ClearGeckoRuntime {
 
     fun revokePermissionFromHost(origin: String) {
         val trimmed = origin.trim()
-        val host = runCatching { android.net.Uri.parse(trimmed).host }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: trimmed.substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@').substringBefore(':').takeIf { it.isNotBlank() }
-            ?: return
+        val parsedHost = runCatching { android.net.Uri.parse(trimmed).host }.getOrNull()?.takeIf { it.isNotBlank() }
+        val host = parsedHost ?: run {
+            val authority = trimmed.substringAfter("://", trimmed)
+                .substringBefore('/').substringBefore('?').substringBefore('#').substringAfterLast('@')
+            if (authority.startsWith("[")) {
+                val close = authority.indexOf(']')
+                if (close >= 0) authority.substring(0, close + 1) else null
+            } else {
+                authority.substringBefore(':').takeIf { it.isNotBlank() }
+            }
+        } ?: return
         instance?.storageController?.clearDataFromHost(
             host,
             org.mozilla.geckoview.StorageController.ClearFlags.PERMISSIONS or
@@ -302,6 +378,7 @@ object ClearGeckoRuntime {
             override fun onUninstalled(extension: WebExtension) {
                 Log.i(TAG, "Extension onUninstalled: ${extension.id}")
                 registeredExtensions.remove(extension.id)
+                globalExtensionActions.remove(extension.id)
                 if (extension.id == UBLOCK_ID) {
                     uBlockExtension = null
                     uBlockOptionsUrl = null
@@ -323,6 +400,7 @@ object ClearGeckoRuntime {
             override fun onReady(extension: WebExtension) {
                 Log.i(TAG, "Extension onReady: ${extension.id}, options=${extension.metaData.optionsPageUrl}, base=${extension.metaData.baseUrl}")
                 registeredExtensions[extension.id] = extension
+                attachGlobalActionDelegate(extension)
                 if (extension.id == UBLOCK_ID) {
                     uBlockExtension = extension
                     val url = resolveUBlockOptionsUrl(extension)
@@ -344,6 +422,7 @@ object ClearGeckoRuntime {
                     if (extension != null) {
                         uBlockExtension = extension
                         registeredExtensions[extension.id] = extension
+                        attachGlobalActionDelegate(extension)
                         runtime.webExtensionController.setAllowedInPrivateBrowsing(extension, true).accept(
                             { updated ->
                                 if (updated != null) {

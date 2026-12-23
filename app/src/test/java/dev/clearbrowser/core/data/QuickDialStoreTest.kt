@@ -21,6 +21,7 @@ class QuickDialStoreTest {
         assertEquals("github.com", item?.title)
         assertEquals(1, store.items.value.size)
 
+        store.flush()
         val reloaded = QuickDialStore(file)
         assertEquals("https://github.com", reloaded.items.value.first().url)
     }

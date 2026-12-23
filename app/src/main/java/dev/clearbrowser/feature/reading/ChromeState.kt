@@ -92,10 +92,9 @@ class ScrollIntentDetector(
             return direction
         }
 
+        val absDelta = kotlin.math.abs(delta)
         if (observed != pendingDirection) {
-            val absDelta = kotlin.math.abs(delta)
-            if (accumulated > 0 && absDelta < accumulated) {
-                // Absorb minor counter-movement (micro-jitter) when direction is undecided
+            if (direction == Direction.NONE && accumulated > 0 && absDelta < accumulated) {
                 accumulated -= absDelta
                 return Direction.NONE
             }
@@ -103,7 +102,7 @@ class ScrollIntentDetector(
             accumulated = 0
         }
 
-        accumulated += kotlin.math.abs(delta)
+        accumulated += absDelta
         if (accumulated >= thresholdPx) {
             direction = observed
             pendingDirection = Direction.NONE

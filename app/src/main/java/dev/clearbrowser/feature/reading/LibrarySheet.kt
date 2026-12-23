@@ -171,14 +171,18 @@ fun LibrarySheet(
         val now = System.currentTimeMillis()
         downloads.map { item ->
             val time = formatRelativeTime(item.timestamp, now)
-            val size = formatFileSize(item.totalSizeBytes)
+            val size = if (item.totalSizeBytes > 0L) formatFileSize(item.totalSizeBytes) else ""
             val subtitle = when (item.status) {
                 DownloadManager.STATUS_SUCCESSFUL -> {
-                    if (time.isBlank()) size else "$size · $time"
+                    when {
+                        size.isNotEmpty() && time.isNotBlank() -> "$size · $time"
+                        size.isNotEmpty() -> size
+                        else -> time
+                    }
                 }
                 DownloadManager.STATUS_RUNNING -> {
                     val downloaded = formatFileSize(item.downloadedBytes)
-                    if (item.totalSizeBytes > 0) {
+                    if (item.totalSizeBytes > 0L) {
                         "$downloadingLabel $downloaded / $size"
                     } else {
                         "$downloadingLabel $downloaded"
@@ -188,7 +192,11 @@ fun LibrarySheet(
                 DownloadManager.STATUS_FAILED -> {
                     if (time.isBlank()) downloadFailedLabel else "$downloadFailedLabel · $time"
                 }
-                else -> if (time.isBlank()) size else "$size · $time"
+                else -> when {
+                    size.isNotEmpty() && time.isNotBlank() -> "$size · $time"
+                    size.isNotEmpty() -> size
+                    else -> time
+                }
             }
             DisplayDownloadItem(
                 item = item,
@@ -514,8 +522,17 @@ private fun hostOf(url: String): String {
     return if (host.startsWith("www.", ignoreCase = true)) host.substring(4) else host
 }
 
-private val dateFormatter = ThreadLocal.withInitial {
-    SimpleDateFormat("MMM d", Locale.getDefault())
+private val dateFormatter = ThreadLocal<Pair<Locale, SimpleDateFormat>>()
+
+private fun formatMonthDay(millis: Long): String {
+    val locale = Locale.getDefault()
+    val cached = dateFormatter.get()
+    val formatter = if (cached != null && cached.first == locale) {
+        cached.second
+    } else {
+        SimpleDateFormat("MMM d", locale).also { dateFormatter.set(locale to it) }
+    }
+    return formatter.format(Date(millis))
 }
 
 /**
@@ -531,9 +548,7 @@ internal fun formatRelativeTime(visitedAtMillis: Long, now: Long = System.curren
         diffSeconds < 3600 -> "${diffSeconds / 60}m ago"
         diffSeconds < 86400 -> "${diffSeconds / 3600}h ago"
         diffSeconds < 604800 -> "${diffSeconds / 86400}d ago"
-        else -> {
-            dateFormatter.get()?.format(Date(visitedAtMillis)).orEmpty()
-        }
+        else -> formatMonthDay(visitedAtMillis)
     }
 }
 

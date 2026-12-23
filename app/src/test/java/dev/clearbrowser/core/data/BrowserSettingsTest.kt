@@ -164,4 +164,40 @@ class BrowserSettingsTest {
         val settings = BrowserSettings(autoAcceptAllPermissions = true)
         assertEquals(true, settings.autoAcceptAllPermissions)
     }
+
+    @Test
+    fun defaultCompactChromeWidthIsFalse() {
+        val settings = BrowserSettings()
+        assertEquals(false, settings.compactChromeWidth)
+    }
+
+    @Test
+    fun customCompactChromeWidthIsRetained() {
+        val settings = BrowserSettings(compactChromeWidth = true)
+        assertEquals(true, settings.compactChromeWidth)
+    }
+
+    @Test
+    fun defaultMinimizedChromeStyleIsHandle() {
+        val settings = BrowserSettings()
+        assertEquals(MinimizedChromeStyle.HANDLE, settings.minimizedChromeStyle)
+    }
+
+    @Test
+    fun customMinimizedChromeStyleIsRetained() {
+        val settings = BrowserSettings(minimizedChromeStyle = MinimizedChromeStyle.SAFARI_BAR)
+        assertEquals(MinimizedChromeStyle.SAFARI_BAR, settings.minimizedChromeStyle)
+    }
+
+    @Test
+    fun defaultSwipeUpForMenuIsTrue() {
+        val settings = BrowserSettings()
+        assertEquals(true, settings.swipeUpForMenu)
+    }
+
+    @Test
+    fun customSwipeUpForMenuIsRetained() {
+        val settings = BrowserSettings(swipeUpForMenu = false)
+        assertEquals(false, settings.swipeUpForMenu)
+    }
 }

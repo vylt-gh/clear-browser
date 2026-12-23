@@ -93,12 +93,13 @@ class MainActivity : ComponentActivity() {
             if (intent?.action == dev.clearbrowser.core.data.DownloadNotificationManager.ACTION_CANCEL_DOWNLOAD) {
                 val id = intent.getLongExtra(dev.clearbrowser.core.data.DownloadNotificationManager.EXTRA_DOWNLOAD_ID, -1L)
                 if (id != -1L) {
+                    val appContext = (context ?: this@MainActivity).applicationContext
                     val pending = goAsync()
                     kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                         try {
-                            downloads.remove(id)
-                            runOnUiThread {
-                                Toast.makeText(this@MainActivity, R.string.download_cancelled, Toast.LENGTH_SHORT).show()
+                            runCatching { downloads.remove(id) }
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                Toast.makeText(appContext, R.string.download_cancelled, Toast.LENGTH_SHORT).show()
                             }
                         } finally {
                             pending.finish()
@@ -256,6 +257,16 @@ class MainActivity : ComponentActivity() {
      * memory until flushed. Without this, backgrounding the app to check a
      * 2FA code can log you out of the thing you were logging into.
      */
+    override fun onResume() {
+        super.onResume()
+        vm?.onHostResumed()
+    }
+
+    override fun onPause() {
+        vm?.onHostPaused()
+        super.onPause()
+    }
+
     override fun onStop() {
         super.onStop()
         // `onStop` is the only callback that reliably runs before the process
@@ -299,8 +310,13 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         val viewModel = vm
         val action = intent.action
-        val command = intent.getStringExtra("command") ?: intent.getStringExtra("action")
-        android.util.Log.i("ClearBrowser", "handleIntent: command=$command, action=$action, vm=$viewModel")
+        val command = if (BuildConfig.DEBUG) {
+            (intent.getStringExtra("command") ?: intent.getStringExtra("action")).also { cmd ->
+                android.util.Log.i("ClearBrowser", "handleIntent: command=$cmd, action=$action, vm=$viewModel")
+            }
+        } else {
+            null
+        }
         if (viewModel == null) return
 
         when {
@@ -377,6 +393,31 @@ class MainActivity : ComponentActivity() {
             }
             command == "settings" || action == "dev.clearbrowser.ACTION_SETTINGS" -> {
                 viewModel.openSettings()
+            }
+            command == "customizer" || command == "customize_chrome" || action == "dev.clearbrowser.ACTION_CUSTOMIZER" -> {
+                viewModel.openChromeCustomizer()
+            }
+            command == "chrome_layout" || action == "dev.clearbrowser.ACTION_CHROME_LAYOUT" -> {
+                val raw = intent.getStringExtra("layout")
+                if (raw.equals("reset", ignoreCase = true) || raw.isNullOrBlank()) {
+                    settings.resetChromeLayout()
+                } else {
+                    settings.setChromeLayout(dev.clearbrowser.core.data.ChromeItem.decodeLayout(raw))
+                }
+            }
+            command == "compact_width" || action == "dev.clearbrowser.ACTION_COMPACT_WIDTH" -> {
+                settings.setCompactChromeWidth(intent.getBooleanExtra("enabled", true))
+            }
+            command == "minimized_style" || action == "dev.clearbrowser.ACTION_MINIMIZED_STYLE" -> {
+                val styleStr = intent.getStringExtra("style")?.uppercase()
+                val style = when (styleStr) {
+                    "SAFARI", "SAFARI_BAR", "MINI", "URL" -> dev.clearbrowser.core.data.MinimizedChromeStyle.SAFARI_BAR
+                    else -> dev.clearbrowser.core.data.MinimizedChromeStyle.HANDLE
+                }
+                settings.setMinimizedChromeStyle(style)
+            }
+            command == "swipe_up_menu" || action == "dev.clearbrowser.ACTION_SWIPE_UP_MENU" -> {
+                settings.setSwipeUpForMenu(intent.getBooleanExtra("enabled", true))
             }
             command == "onboarding" || action == "dev.clearbrowser.ACTION_ONBOARDING" -> {
                 viewModel.openOnboarding()
@@ -464,6 +505,10 @@ class MainActivity : ComponentActivity() {
                     else -> dev.clearbrowser.core.data.ChromeTheme.CLEAR
                 }
                 settings.setChromeTheme(theme)
+            }
+            command == "liquid_glass_blur" || command == "lg_blur" || action == "dev.clearbrowser.ACTION_LG_BLUR" -> {
+                val amount = intent.getIntExtra("amount", dev.clearbrowser.core.data.SettingsStore.DEFAULT_LIQUID_GLASS_BLUR)
+                settings.setLiquidGlassBlur(amount)
             }
             command == "position" || action == "dev.clearbrowser.ACTION_SET_POSITION" -> {
                 val posStr = intent.getStringExtra("position")?.uppercase()
@@ -568,6 +613,7 @@ class MainActivity : ComponentActivity() {
             command == "dismiss" || command == "close_sheets" || action == "dev.clearbrowser.ACTION_DISMISS" -> {
                 viewModel.closeExtensionPopup()
                 viewModel.closeContextMenu()
+                viewModel.closeChromeCustomizer()
                 viewModel.closeSettings()
                 viewModel.closeExtensions()
                 viewModel.closeLibrary()
@@ -767,7 +813,7 @@ class MainActivity : ComponentActivity() {
         BackHandler(enabled = true) {
             val canBack = viewModel.canGoBack()
             when {
-                state.onboardingVisible -> viewModel.completeOnboarding()
+                state.onboardingVisible && state.settings.onboardingCompleted -> viewModel.completeOnboarding()
                 !state.settings.onboardingCompleted -> finish()
                 // Fullscreen video / element is highest priority to exit on back press.
                 state.isFullscreen -> viewModel.exitFullScreen()
@@ -783,6 +829,7 @@ class MainActivity : ComponentActivity() {
                 state.reloadPopupVisible -> viewModel.closeReloadPopup()
                 // Dedicated sheets
                 state.extensionPopup != null -> viewModel.closeExtensionPopup()
+                state.chromeCustomizerVisible -> viewModel.closeChromeCustomizer()
                 state.settingsVisible -> viewModel.closeSettings()
                 state.extensionsVisible -> viewModel.closeExtensions()
                 // The sheets are the next thing to go: a back gesture while a
@@ -799,6 +846,7 @@ class MainActivity : ComponentActivity() {
         ReadingScreen(
             state = state,
             backdropBlur = viewModel.backdropBlur,
+            suggestionsBackdrop = viewModel.suggestionsBackdrop,
             bookmarks = bookmarkEntries,
             history = historyEntries,
             downloads = downloadEntries,
@@ -811,6 +859,7 @@ class MainActivity : ComponentActivity() {
             attachEngine = { parent -> viewModel.attach(parent, this, host) },
             onSystemDarkChange = viewModel::setSystemDark,
             onBack = viewModel::goBack,
+            onForward = { viewModel.goForward() },
             onReload = viewModel::reloadOrStop,
             onStop = viewModel::reloadOrStop,
             onMenu = viewModel::toggleMenuPopup,
@@ -846,6 +895,14 @@ class MainActivity : ComponentActivity() {
             },
             onTextZoomChange = viewModel::setTextZoom,
             onChromeThemeChange = settings::setChromeTheme,
+            onLiquidGlassBlurChange = settings::setLiquidGlassBlur,
+            onCompactChromeWidthChange = settings::setCompactChromeWidth,
+            onMinimizedChromeStyleChange = settings::setMinimizedChromeStyle,
+            onSwipeUpForMenuChange = settings::setSwipeUpForMenu,
+            onOpenChromeCustomizer = viewModel::openChromeCustomizer,
+            onCloseChromeCustomizer = viewModel::closeChromeCustomizer,
+            onChromeLayoutChange = settings::setChromeLayout,
+            onResetChromeLayout = settings::resetChromeLayout,
             onSharePage = {
                 val s = viewModel.state.value
                 sharePage(s.url, s.title)
@@ -895,6 +952,7 @@ class MainActivity : ComponentActivity() {
             onCloseTabs = viewModel::closeTabs,
             onExpandOmnibox = viewModel::expandOmnibox,
             onChromeBounds = viewModel::reserveChromeBounds,
+            onSuggestionsBounds = viewModel::updateSuggestionsBounds,
             onToggleChrome = viewModel::toggleChrome,
             onNavigate = viewModel::navigate,
             onCollapseOmnibox = viewModel::collapseOmnibox,

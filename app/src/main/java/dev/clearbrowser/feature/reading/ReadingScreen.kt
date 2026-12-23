@@ -80,7 +80,8 @@ import kotlin.math.roundToInt
 @Composable
 fun ReadingScreen(
     state: ReadingUiState,
-    backdropBlur: StateFlow<androidx.compose.ui.graphics.ImageBitmap?> = MutableStateFlow(null),
+    backdropBlur: StateFlow<dev.clearbrowser.core.engine.BackdropSample?> = EmptyBackdropSampleFlow,
+    suggestionsBackdrop: StateFlow<dev.clearbrowser.core.engine.BackdropSample?> = EmptyBackdropSampleFlow,
     bookmarks: List<dev.clearbrowser.core.data.Bookmark>,
     history: List<dev.clearbrowser.core.data.HistoryEntry>,
     downloads: List<dev.clearbrowser.core.data.DownloadItem> = emptyList(),
@@ -93,6 +94,7 @@ fun ReadingScreen(
     attachEngine: (ViewGroup) -> Unit,
     onSystemDarkChange: (Boolean) -> Unit,
     onBack: () -> Unit,
+    onForward: () -> Unit = {},
     onReload: () -> Unit,
     onStop: () -> Unit,
     onNavigate: (String) -> Unit,
@@ -107,6 +109,7 @@ fun ReadingScreen(
     onToggleChrome: () -> Unit,
     onExpandOmnibox: () -> Unit,
     onChromeBounds: (android.graphics.RectF?) -> Unit,
+    onSuggestionsBounds: (android.graphics.RectF?) -> Unit = {},
     onToggleBookmark: () -> Unit,
     onOpenLibrary: () -> Unit,
     onSelectLibraryTab: (LibraryTab) -> Unit,
@@ -155,6 +158,14 @@ fun ReadingScreen(
     onCompleteOnboarding: () -> Unit = {},
     onTextZoomChange: (Int) -> Unit = {},
     onChromeThemeChange: (dev.clearbrowser.core.data.ChromeTheme) -> Unit = {},
+    onLiquidGlassBlurChange: (Int) -> Unit = {},
+    onCompactChromeWidthChange: (Boolean) -> Unit = {},
+    onMinimizedChromeStyleChange: (dev.clearbrowser.core.data.MinimizedChromeStyle) -> Unit = {},
+    onSwipeUpForMenuChange: (Boolean) -> Unit = {},
+    onOpenChromeCustomizer: () -> Unit = {},
+    onCloseChromeCustomizer: () -> Unit = {},
+    onChromeLayoutChange: (List<dev.clearbrowser.core.data.ChromeItem>) -> Unit = {},
+    onResetChromeLayout: () -> Unit = {},
     onHideHandleChange: (Boolean) -> Unit = {},
     onPullToRefreshChange: (Boolean) -> Unit = {},
     onCanopyDownloadsChange: (Boolean) -> Unit = {},
@@ -389,15 +400,23 @@ fun ReadingScreen(
                 }
             }
 
-            if (state.chromeMode == ChromeMode.EXPANDED && !state.isFullscreen) {
+            val showScrim = (state.chromeMode == ChromeMode.EXPANDED || state.menuPopupVisible || state.reloadPopupVisible) && !state.isFullscreen
+            if (showScrim) {
+                val scrimAlpha = if (state.chromeMode == ChromeMode.EXPANDED) 0.28f else 0.16f
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.28f))
+                        .background(MaterialTheme.colorScheme.scrim.copy(alpha = scrimAlpha))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClick = onCollapseOmnibox,
+                            onClick = {
+                                when {
+                                    state.menuPopupVisible -> onCloseMenuPopup()
+                                    state.reloadPopupVisible -> onDismissReloadPopup()
+                                    else -> onCollapseOmnibox()
+                                }
+                            },
                         ),
                 )
             }
@@ -406,16 +425,20 @@ fun ReadingScreen(
                 ChromeSurface(
                     state = state,
                     backdropBlur = backdropBlur,
+                    suggestionsBackdrop = suggestionsBackdrop,
                     onBack = onBack,
+                    onForward = onForward,
                     onReload = onReload,
                     onStop = onStop,
                     onMenu = onMenu,
                     onOpenTabs = onOpenTabs,
+                    onNewTab = onNewTab,
                     onExpandOmnibox = onExpandOmnibox,
                     onNavigate = onNavigate,
                     onCollapseOmnibox = onCollapseOmnibox,
                     onReveal = onToggleChrome,
                     onBoundsChanged = onChromeBounds,
+                    onSuggestionsBoundsChanged = onSuggestionsBounds,
                     onQueryChange = onOmniboxQueryChange,
                     onDismissMenuPopup = onCloseMenuPopup,
                     onToggleReloadPopup = onToggleReloadPopup,
@@ -431,6 +454,7 @@ fun ReadingScreen(
                     onCopyLink = onCopyLink,
                     onAddToHomeScreen = onAddToHomeScreen,
                     onSettings = onOpenSettings,
+                    onOpenCustomizer = onOpenChromeCustomizer,
                     onToggleBookmark = onToggleBookmark,
                     onToggleChrome = onToggleChrome,
                     onHandlePositionRatioChange = onHandlePositionRatioChange,
@@ -497,6 +521,11 @@ fun ReadingScreen(
                     onWebThemeChange = onWebThemeChange,
                     onTextZoomChange = onTextZoomChange,
                     onChromeThemeChange = onChromeThemeChange,
+                    onLiquidGlassBlurChange = onLiquidGlassBlurChange,
+                    onCompactChromeWidthChange = onCompactChromeWidthChange,
+                    onMinimizedChromeStyleChange = onMinimizedChromeStyleChange,
+                    onSwipeUpForMenuChange = onSwipeUpForMenuChange,
+                    onOpenChromeCustomizer = onOpenChromeCustomizer,
                     onHideHandleChange = onHideHandleChange,
                     onPullToRefreshChange = onPullToRefreshChange,
                     onCanopyDownloadsChange = onCanopyDownloadsChange,
@@ -568,6 +597,21 @@ fun ReadingScreen(
                     onExportBookmarks = onExportBookmarks,
                     onImportBookmarks = onImportBookmarks,
                     onDismiss = onCloseLibrary,
+                )
+            }
+
+            if (state.chromeCustomizerVisible) {
+                ChromeCustomizerOverlay(
+                    chromeLayout = state.settings.chromeLayout,
+                    chromeTheme = state.settings.chromeTheme,
+                    appTheme = state.settings.appTheme,
+                    compactChromeWidth = state.settings.compactChromeWidth,
+                    swipeUpForMenu = state.settings.swipeUpForMenu,
+                    tabCount = state.tabs.size,
+                    onLayoutChange = onChromeLayoutChange,
+                    onCompactWidthChange = onCompactChromeWidthChange,
+                    onReset = onResetChromeLayout,
+                    onDismiss = onCloseChromeCustomizer,
                 )
             }
 

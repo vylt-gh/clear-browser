@@ -24,9 +24,39 @@ class SitePermissionStore internal constructor(private val file: File) {
     val permissions: StateFlow<List<SitePermission>> = _permissions.asStateFlow()
 
     private val lock = Any()
+    private val writeLock = Any()
+    private val saveQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var snapshotVersion = 0L
+    private var writtenVersion = 0L
+    private val writeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ClearBrowser-SitePermIO").apply { isDaemon = true }
+    }
 
     init {
         _permissions.value = readFromDisk()
+    }
+
+    fun flush() {
+        synchronized(writeLock) {
+            saveQueued.set(false)
+            val (ver, snap) = synchronized(lock) { snapshotVersion to _permissions.value }
+            if (ver > writtenVersion && writeToDisk(snap)) {
+                writtenVersion = ver
+            }
+        }
+    }
+
+    private fun scheduleWrite() {
+        if (!saveQueued.compareAndSet(false, true)) return
+        writeExecutor.execute {
+            synchronized(writeLock) {
+                saveQueued.set(false)
+                val (ver, snap) = synchronized(lock) { snapshotVersion to _permissions.value }
+                if (ver > writtenVersion && writeToDisk(snap)) {
+                    writtenVersion = ver
+                }
+            }
+        }
     }
 
     fun recordPermission(origin: String, permissionType: String, atMillis: Long = System.currentTimeMillis()) {
@@ -43,8 +73,9 @@ class SitePermissionStore internal constructor(private val file: File) {
             }
             current.add(0, SitePermission(cleanOrigin, cleanType, atMillis))
             _permissions.value = current
-            writeToDisk(current)
+            snapshotVersion++
         }
+        scheduleWrite()
     }
 
     /**
@@ -142,8 +173,9 @@ class SitePermissionStore internal constructor(private val file: File) {
         val cleanHost = extractHost(origin)
         val hasSchemePort = extractSchemePort(origin) != null
         val normType = permissionType.trim().lowercase()
-        synchronized(lock) {
-            val next = _permissions.value.filterNot {
+        val changed = synchronized(lock) {
+            val prev = _permissions.value
+            val next = prev.filterNot {
                 val entryHasScheme = extractSchemePort(it.origin) != null
                 val matchesOrigin = if (hasSchemePort && entryHasScheme) {
                     originKey(it.origin) == cleanKey
@@ -152,30 +184,49 @@ class SitePermissionStore internal constructor(private val file: File) {
                 }
                 matchesOrigin && it.permissionType.trim().lowercase() == normType
             }
-            _permissions.value = next
-            writeToDisk(next)
+            if (next.size == prev.size) {
+                false
+            } else {
+                _permissions.value = next
+                snapshotVersion++
+                true
+            }
         }
+        if (changed) scheduleWrite()
     }
 
     fun revokeOrigin(origin: String) {
         val cleanKey = originKey(origin)
         val cleanHost = extractHost(origin)
         val hasSchemePort = extractSchemePort(origin) != null
-        synchronized(lock) {
-            val next = _permissions.value.filterNot {
+        val changed = synchronized(lock) {
+            val prev = _permissions.value
+            val next = prev.filterNot {
                 val entryHasScheme = extractSchemePort(it.origin) != null
                 if (hasSchemePort && entryHasScheme) originKey(it.origin) == cleanKey else extractHost(it.origin) == cleanHost
             }
-            _permissions.value = next
-            writeToDisk(next)
+            if (next.size == prev.size) {
+                false
+            } else {
+                _permissions.value = next
+                snapshotVersion++
+                true
+            }
         }
+        if (changed) scheduleWrite()
     }
 
     fun clearAll() {
-        synchronized(lock) {
-            _permissions.value = emptyList()
-            writeToDisk(emptyList())
+        val changed = synchronized(lock) {
+            if (_permissions.value.isEmpty()) {
+                false
+            } else {
+                _permissions.value = emptyList()
+                snapshotVersion++
+                true
+            }
         }
+        if (changed) scheduleWrite()
     }
 
     private fun readFromDisk(): List<SitePermission> {
@@ -192,8 +243,8 @@ class SitePermissionStore internal constructor(private val file: File) {
         }.getOrDefault(emptyList())
     }
 
-    private fun writeToDisk(entries: List<SitePermission>) {
-        runCatching {
+    private fun writeToDisk(entries: List<SitePermission>): Boolean {
+        return runCatching {
             if (entries.isEmpty()) {
                 AtomicJsonFile.delete(file)
             } else {
@@ -209,7 +260,9 @@ class SitePermissionStore internal constructor(private val file: File) {
                 }
                 AtomicJsonFile.write(file, array.toString())
             }
-        }
+        }.onFailure { err ->
+            android.util.Log.w("SitePermissionStore", "Failed to persist site permissions", err)
+        }.isSuccess
     }
 
     companion object {

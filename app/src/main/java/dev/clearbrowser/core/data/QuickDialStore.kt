@@ -23,9 +23,39 @@ class QuickDialStore internal constructor(private val file: File) {
     val items: StateFlow<List<QuickDialItem>> = _items.asStateFlow()
 
     private val lock = Any()
+    private val writeLock = Any()
+    private val saveQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var snapshotVersion = 0L
+    private var writtenVersion = 0L
+    private val writeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ClearBrowser-QuickDialIO").apply { isDaemon = true }
+    }
 
     init {
         _items.value = readFromDisk()
+    }
+
+    private fun scheduleWrite() {
+        if (!saveQueued.compareAndSet(false, true)) return
+        writeExecutor.execute {
+            synchronized(writeLock) {
+                saveQueued.set(false)
+                val (ver, snap) = synchronized(lock) { snapshotVersion to _items.value }
+                if (ver > writtenVersion && writeToDisk(snap)) {
+                    writtenVersion = ver
+                }
+            }
+        }
+    }
+
+    fun flush() {
+        synchronized(writeLock) {
+            saveQueued.set(false)
+            val (ver, snap) = synchronized(lock) { snapshotVersion to _items.value }
+            if (ver > writtenVersion && writeToDisk(snap)) {
+                writtenVersion = ver
+            }
+        }
     }
 
     fun add(rawUrl: String, rawTitle: String): QuickDialItem? {
@@ -37,8 +67,9 @@ class QuickDialStore internal constructor(private val file: File) {
             current.removeAll { it.url.equals(url, ignoreCase = true) }
             current.add(item)
             _items.value = current
-            writeToDisk(current)
+            snapshotVersion++
         }
+        scheduleWrite()
         return item
     }
 
@@ -58,17 +89,25 @@ class QuickDialStore internal constructor(private val file: File) {
                 current.add(item)
             }
             _items.value = current
-            writeToDisk(current)
+            snapshotVersion++
         }
+        scheduleWrite()
         return item
     }
 
     fun remove(url: String) {
-        synchronized(lock) {
-            val updated = _items.value.filterNot { it.url.equals(url, ignoreCase = true) }
-            _items.value = updated
-            writeToDisk(updated)
+        val changed = synchronized(lock) {
+            val prev = _items.value
+            val updated = prev.filterNot { it.url.equals(url, ignoreCase = true) }
+            if (updated.size == prev.size) {
+                false
+            } else {
+                _items.value = updated
+                snapshotVersion++
+                true
+            }
         }
+        if (changed) scheduleWrite()
     }
 
     private fun normalizeQuickDialUrl(raw: String): String? {
@@ -132,8 +171,8 @@ class QuickDialStore internal constructor(private val file: File) {
         }.getOrDefault(emptyList())
     }
 
-    private fun writeToDisk(entries: List<QuickDialItem>) {
-        runCatching {
+    private fun writeToDisk(entries: List<QuickDialItem>): Boolean {
+        return runCatching {
             if (entries.isEmpty()) {
                 AtomicJsonFile.delete(file)
             } else {
@@ -148,7 +187,9 @@ class QuickDialStore internal constructor(private val file: File) {
                 }
                 AtomicJsonFile.write(file, array.toString())
             }
-        }
+        }.onFailure { err ->
+            android.util.Log.w("QuickDialStore", "Failed to persist quick dial", err)
+        }.isSuccess
     }
 
     companion object {

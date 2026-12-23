@@ -89,6 +89,21 @@ data class BrowserSettings(
     /** Visual styling theme for the browser chrome (Clear, Acrylic, Material). */
     val chromeTheme: ChromeTheme = ChromeTheme.CLEAR,
 
+    /** Optical blur strength percentage (0..100) for the Liquid Glass theme. */
+    val liquidGlassBlur: Int = SettingsStore.DEFAULT_LIQUID_GLASS_BLUR,
+
+    /** Ordered items displayed in the bottom chrome bar; omitted actions live in the three-dots menu. */
+    val chromeLayout: List<ChromeItem> = ChromeItem.DEFAULT_LAYOUT,
+
+    /** Shrink the navigation bar to the minimum width needed for its buttons and domain. */
+    val compactChromeWidth: Boolean = false,
+
+    /** Appearance of the collapsed chrome when reading (orb handle vs Safari-style mini URL pill). */
+    val minimizedChromeStyle: MinimizedChromeStyle = MinimizedChromeStyle.HANDLE,
+
+    /** Whether swiping up on the bottom chrome bar opens the quick menu. */
+    val swipeUpForMenu: Boolean = true,
+
     /** Whether to completely hide the collapsed handle when reading. */
     val hideHandle: Boolean = false,
 
@@ -157,6 +172,30 @@ class SettingsStore(context: Context) {
 
     fun setChromeTheme(theme: ChromeTheme) = update { it.copy(chromeTheme = theme) }
 
+    fun setLiquidGlassBlur(amount: Int) = update {
+        it.copy(liquidGlassBlur = amount.coerceIn(MIN_LIQUID_GLASS_BLUR, MAX_LIQUID_GLASS_BLUR))
+    }
+
+    fun setChromeLayout(items: List<ChromeItem>) = update {
+        it.copy(chromeLayout = ChromeItem.sanitizeLayout(items))
+    }
+
+    fun resetChromeLayout() = update {
+        it.copy(chromeLayout = ChromeItem.DEFAULT_LAYOUT)
+    }
+
+    fun setCompactChromeWidth(enabled: Boolean) = update {
+        it.copy(compactChromeWidth = enabled)
+    }
+
+    fun setMinimizedChromeStyle(style: MinimizedChromeStyle) = update {
+        it.copy(minimizedChromeStyle = style)
+    }
+
+    fun setSwipeUpForMenu(enabled: Boolean) = update {
+        it.copy(swipeUpForMenu = enabled)
+    }
+
     fun setHideHandle(enabled: Boolean) = update { it.copy(hideHandle = enabled) }
 
     fun setPullToRefresh(enabled: Boolean) = update { it.copy(pullToRefresh = enabled) }
@@ -194,6 +233,19 @@ class SettingsStore(context: Context) {
             if (next.webTheme != prev.webTheme) editor.putString(KEY_WEB_THEME, next.webTheme.name)
             if (next.textZoom != prev.textZoom) editor.putInt(KEY_TEXT_ZOOM, next.textZoom)
             if (next.chromeTheme != prev.chromeTheme) editor.putString(KEY_CHROME_THEME, next.chromeTheme.name)
+            if (next.liquidGlassBlur != prev.liquidGlassBlur) editor.putInt(KEY_LIQUID_GLASS_BLUR, next.liquidGlassBlur)
+            if (next.chromeLayout != prev.chromeLayout) {
+                editor.putString(KEY_CHROME_LAYOUT, ChromeItem.encodeLayout(next.chromeLayout))
+            }
+            if (next.compactChromeWidth != prev.compactChromeWidth) {
+                editor.putBoolean(KEY_COMPACT_CHROME_WIDTH, next.compactChromeWidth)
+            }
+            if (next.minimizedChromeStyle != prev.minimizedChromeStyle) {
+                editor.putString(KEY_MINIMIZED_CHROME_STYLE, next.minimizedChromeStyle.name)
+            }
+            if (next.swipeUpForMenu != prev.swipeUpForMenu) {
+                editor.putBoolean(KEY_SWIPE_UP_FOR_MENU, next.swipeUpForMenu)
+            }
             if (next.hideHandle != prev.hideHandle) editor.putBoolean(KEY_HIDE_HANDLE, next.hideHandle)
             if (next.pullToRefresh != prev.pullToRefresh) editor.putBoolean(KEY_PULL_TO_REFRESH, next.pullToRefresh)
             if (next.canopyDownloads != prev.canopyDownloads) editor.putBoolean(KEY_CANOPY_DOWNLOADS, next.canopyDownloads)
@@ -234,6 +286,14 @@ class SettingsStore(context: Context) {
             chromeTheme = prefs.getString(KEY_CHROME_THEME, null)
                 ?.let { runCatching { ChromeTheme.valueOf(it) }.getOrNull() }
                 ?: if (prefs.getBoolean(KEY_ORIGINAL_M3_CHROME, false)) ChromeTheme.MATERIAL else ChromeTheme.CLEAR,
+            liquidGlassBlur = prefs.getInt(KEY_LIQUID_GLASS_BLUR, DEFAULT_LIQUID_GLASS_BLUR)
+                .coerceIn(MIN_LIQUID_GLASS_BLUR, MAX_LIQUID_GLASS_BLUR),
+            chromeLayout = ChromeItem.decodeLayout(prefs.getString(KEY_CHROME_LAYOUT, null)),
+            compactChromeWidth = prefs.getBoolean(KEY_COMPACT_CHROME_WIDTH, false),
+            minimizedChromeStyle = prefs.getString(KEY_MINIMIZED_CHROME_STYLE, null)
+                ?.let { runCatching { MinimizedChromeStyle.valueOf(it) }.getOrNull() }
+                ?: MinimizedChromeStyle.HANDLE,
+            swipeUpForMenu = prefs.getBoolean(KEY_SWIPE_UP_FOR_MENU, true),
             hideHandle = prefs.getBoolean(KEY_HIDE_HANDLE, false),
             pullToRefresh = prefs.getBoolean(KEY_PULL_TO_REFRESH, true),
             canopyDownloads = prefs.getBoolean(KEY_CANOPY_DOWNLOADS, true),
@@ -243,21 +303,29 @@ class SettingsStore(context: Context) {
         )
     }
 
-    private companion object {
-        const val MIN_TEXT_ZOOM = 50
-        const val MAX_TEXT_ZOOM = 250
-        const val KEY_AUTO_HIDE = "auto_hide"
-        const val KEY_IMMERSIVE = "immersive"
-        const val KEY_POSITION = "chrome_position"
-        const val KEY_HANDLE_POSITION_RATIO = "handle_position_ratio"
-        const val KEY_DYNAMIC = "dynamic_color"
-        const val KEY_SEARCH_ENGINE = "search_engine"
-        const val KEY_APP_THEME = "app_theme"
-        const val KEY_WEB_THEME = "web_theme"
-        const val KEY_TEXT_ZOOM = "text_zoom"
-        const val KEY_CHROME_THEME = "chrome_theme"
-        const val KEY_HIDE_HANDLE = "hide_handle"
-        const val KEY_PULL_TO_REFRESH = "pull_to_refresh"
+    companion object {
+        const val MIN_LIQUID_GLASS_BLUR = 0
+        const val MAX_LIQUID_GLASS_BLUR = 100
+        const val DEFAULT_LIQUID_GLASS_BLUR = 20
+        private const val MIN_TEXT_ZOOM = 50
+        private const val MAX_TEXT_ZOOM = 250
+        private const val KEY_AUTO_HIDE = "auto_hide"
+        private const val KEY_IMMERSIVE = "immersive"
+        private const val KEY_POSITION = "chrome_position"
+        private const val KEY_HANDLE_POSITION_RATIO = "handle_position_ratio"
+        private const val KEY_DYNAMIC = "dynamic_color"
+        private const val KEY_SEARCH_ENGINE = "search_engine"
+        private const val KEY_APP_THEME = "app_theme"
+        private const val KEY_WEB_THEME = "web_theme"
+        private const val KEY_TEXT_ZOOM = "text_zoom"
+        private const val KEY_CHROME_THEME = "chrome_theme"
+        private const val KEY_LIQUID_GLASS_BLUR = "liquid_glass_blur"
+        private const val KEY_CHROME_LAYOUT = "chrome_layout"
+        private const val KEY_COMPACT_CHROME_WIDTH = "compact_chrome_width"
+        private const val KEY_MINIMIZED_CHROME_STYLE = "minimized_chrome_style"
+        private const val KEY_SWIPE_UP_FOR_MENU = "swipe_up_for_menu"
+        private const val KEY_HIDE_HANDLE = "hide_handle"
+        private const val KEY_PULL_TO_REFRESH = "pull_to_refresh"
         const val KEY_CANOPY_DOWNLOADS = "canopy_downloads"
         const val KEY_AUTO_ACCEPT_ALL_PERMISSIONS = "auto_accept_all_permissions"
         const val KEY_AUTO_ACCEPT_PERMISSIONS = "auto_accept_permissions"

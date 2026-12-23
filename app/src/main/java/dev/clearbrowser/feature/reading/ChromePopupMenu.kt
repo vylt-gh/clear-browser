@@ -18,17 +18,29 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.AddToHomeScreen
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmarks
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.Tab
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.remember
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+import dev.clearbrowser.core.data.ChromeItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -84,6 +96,7 @@ class BubbleShape(
     private val arrowWidth: Dp = BUBBLE_ARROW_WIDTH,
     private val arrowHeight: Dp = 10.dp,
     private val arrowOffsetFromRight: Dp = 16.dp,
+    private val arrowOnLeft: Boolean = false,
 ) : Shape {
     override fun createOutline(
         size: Size,
@@ -106,7 +119,8 @@ class BubbleShape(
             lineTo(w, h - cr)
             quadraticTo(w, h, w - cr, h)
 
-            val arrowRight = if (layoutDirection == LayoutDirection.Rtl) {
+            val placeLeft = (layoutDirection == LayoutDirection.Rtl) xor arrowOnLeft
+            val arrowRight = if (placeLeft) {
                 aOffset + aw
             } else {
                 w - aOffset
@@ -136,6 +150,7 @@ class ChromePopupPositionProvider(
     private val density: Density,
     private val arrowTipOffsetFromRight: Dp = 24.dp,
     private val gap: Dp = 6.dp,
+    private val anchorOnLeft: Boolean = false,
 ) : PopupPositionProvider {
     override fun calculatePosition(
         anchorBounds: IntRect,
@@ -148,7 +163,8 @@ class ChromePopupPositionProvider(
         val marginPx = with(density) { 12.dp.roundToPx() }
 
         val anchorCenterX = anchorBounds.left + anchorBounds.width / 2
-        val targetPopupX = if (layoutDirection == LayoutDirection.Rtl) {
+        val placeLeft = (layoutDirection == LayoutDirection.Rtl) xor anchorOnLeft
+        val targetPopupX = if (placeLeft) {
             anchorCenterX - arrowTipPx
         } else {
             anchorCenterX - (popupContentSize.width - arrowTipPx)
@@ -167,9 +183,21 @@ class ChromePopupPositionProvider(
 @Composable
 fun ChromePopupMenu(
     visible: Boolean,
+    chromeLayout: List<ChromeItem> = ChromeItem.DEFAULT_LAYOUT,
+    anchorOnLeft: Boolean = false,
+    canGoBack: Boolean = false,
+    canGoForward: Boolean = false,
+    isLoading: Boolean = false,
+    tabCount: Int = 1,
     canBookmark: Boolean = false,
     isBookmarked: Boolean = false,
     canShare: Boolean = false,
+    onBack: () -> Unit = {},
+    onForward: () -> Unit = {},
+    onReload: () -> Unit = {},
+    onStop: () -> Unit = {},
+    onOpenTabs: () -> Unit = {},
+    onNewTab: () -> Unit = {},
     onToggleBookmark: () -> Unit = {},
     onDismiss: () -> Unit,
     onBookmarks: () -> Unit,
@@ -187,108 +215,228 @@ fun ChromePopupMenu(
 ) {
     if (!visible) return
 
-    PopupSurface(chromeTheme = chromeTheme, modifier = modifier) {
-        PopupMenuItem(
-            icon = Icons.Rounded.Bookmarks,
-            label = stringResource(R.string.menu_bookmarks),
-            onClick = {
-                onDismiss()
-                onBookmarks()
-            },
-            trailing = if (canBookmark) {
-                {
-                    IconButton(
-                        onClick = onToggleBookmark,
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (isBookmarked) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = if (isBookmarked) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+    val overflow = remember(chromeLayout) { ChromeItem.overflowItems(chromeLayout) }
+    val bookmarksInBar = remember(chromeLayout) { ChromeItem.BOOKMARKS in chromeLayout }
+    val bookmarkPageInBar = remember(chromeLayout) { ChromeItem.BOOKMARK_PAGE in chromeLayout }
+
+    PopupSurface(chromeTheme = chromeTheme, arrowOnLeft = anchorOnLeft, modifier = modifier) {
+        overflow.forEach { item ->
+            when (item) {
+                ChromeItem.BACK -> {
+                    if (canGoBack) {
+                        PopupMenuItem(
+                            icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                            label = stringResource(R.string.chrome_back),
+                            onClick = {
+                                onDismiss()
+                                onBack()
                             },
                         )
                     }
                 }
-            } else null,
-        )
-        PopupMenuItem(
-            icon = Icons.Rounded.History,
-            label = stringResource(R.string.menu_history),
-            onClick = {
-                onDismiss()
-                onHistory()
-            },
-        )
-        PopupMenuItem(
-            icon = Icons.Rounded.Download,
-            label = stringResource(R.string.menu_downloads),
-            onClick = {
-                onDismiss()
-                onDownloads()
-            },
-        )
-        PopupMenuItem(
-            icon = Icons.Rounded.Extension,
-            label = stringResource(R.string.menu_extensions),
-            onClick = {
-                onDismiss()
-                onExtensions()
-            },
-        )
-        PopupMenuItem(
-            icon = Icons.Rounded.Search,
-            label = stringResource(R.string.menu_find_in_page),
-            onClick = {
-                onDismiss()
-                onFindInPage()
-            },
-        )
-        if (canShare) {
-            PopupMenuItem(
-                icon = Icons.AutoMirrored.Rounded.AddToHomeScreen,
-                label = stringResource(R.string.menu_add_to_homescreen),
-                onClick = {
-                    onDismiss()
-                    onAddToHomeScreen()
-                },
-            )
-            PopupMenuItem(
-                icon = Icons.Rounded.Share,
-                label = stringResource(R.string.menu_share),
-                onClick = {
-                    onDismiss()
-                    onShare()
-                },
-            )
-            PopupMenuItem(
-                icon = Icons.Rounded.ContentCopy,
-                label = stringResource(R.string.menu_copy_link),
-                onClick = {
-                    onDismiss()
-                    onCopyLink()
-                },
-            )
+                ChromeItem.FORWARD -> {
+                    if (canGoForward) {
+                        PopupMenuItem(
+                            icon = Icons.AutoMirrored.Rounded.ArrowForward,
+                            label = stringResource(R.string.chrome_item_forward),
+                            onClick = {
+                                onDismiss()
+                                onForward()
+                            },
+                        )
+                    }
+                }
+                ChromeItem.RELOAD -> {
+                    PopupMenuItem(
+                        icon = if (isLoading) Icons.Rounded.Close else Icons.Rounded.Refresh,
+                        label = stringResource(if (isLoading) R.string.chrome_reload_stop else R.string.chrome_reload),
+                        onClick = {
+                            onDismiss()
+                            if (isLoading) onStop() else onReload()
+                        },
+                    )
+                }
+                ChromeItem.TABS -> {
+                    PopupMenuItem(
+                        icon = Icons.Rounded.Tab,
+                        label = stringResource(R.string.chrome_item_tabs),
+                        onClick = {
+                            onDismiss()
+                            onOpenTabs()
+                        },
+                        trailing = {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.secondaryContainer)
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (tabCount > 99) "99+" else tabCount.toString(),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 11.sp,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                            }
+                        },
+                    )
+                }
+                ChromeItem.NEW_TAB -> {
+                    PopupMenuItem(
+                        icon = Icons.Rounded.Add,
+                        label = stringResource(R.string.chrome_item_new_tab),
+                        onClick = {
+                            onDismiss()
+                            onNewTab()
+                        },
+                    )
+                }
+                ChromeItem.BOOKMARKS -> {
+                    PopupMenuItem(
+                        icon = Icons.Rounded.Bookmarks,
+                        label = stringResource(R.string.menu_bookmarks),
+                        onClick = {
+                            onDismiss()
+                            onBookmarks()
+                        },
+                        trailing = if (canBookmark && !bookmarkPageInBar) {
+                            {
+                                IconButton(
+                                    onClick = onToggleBookmark,
+                                    modifier = Modifier.size(32.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isBookmarked) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                        tint = if (isBookmarked) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    )
+                                }
+                            }
+                        } else null,
+                    )
+                }
+                ChromeItem.BOOKMARK_PAGE -> {
+                    // Only show as a standalone menu row if Bookmarks isn't already hosting the trailing star.
+                    if (canBookmark && bookmarksInBar) {
+                        PopupMenuItem(
+                            icon = if (isBookmarked) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                            label = stringResource(
+                                if (isBookmarked) R.string.chrome_item_remove_bookmark else R.string.chrome_item_bookmark_page,
+                            ),
+                            onClick = {
+                                onDismiss()
+                                onToggleBookmark()
+                            },
+                        )
+                    }
+                }
+                ChromeItem.HISTORY -> {
+                    PopupMenuItem(
+                        icon = Icons.Rounded.History,
+                        label = stringResource(R.string.menu_history),
+                        onClick = {
+                            onDismiss()
+                            onHistory()
+                        },
+                    )
+                }
+                ChromeItem.DOWNLOADS -> {
+                    PopupMenuItem(
+                        icon = Icons.Rounded.Download,
+                        label = stringResource(R.string.menu_downloads),
+                        onClick = {
+                            onDismiss()
+                            onDownloads()
+                        },
+                    )
+                }
+                ChromeItem.EXTENSIONS -> {
+                    PopupMenuItem(
+                        icon = Icons.Rounded.Extension,
+                        label = stringResource(R.string.menu_extensions),
+                        onClick = {
+                            onDismiss()
+                            onExtensions()
+                        },
+                    )
+                }
+                ChromeItem.FIND_IN_PAGE -> {
+                    PopupMenuItem(
+                        icon = Icons.Rounded.Search,
+                        label = stringResource(R.string.menu_find_in_page),
+                        onClick = {
+                            onDismiss()
+                            onFindInPage()
+                        },
+                    )
+                }
+                ChromeItem.ADD_TO_HOMESCREEN -> {
+                    if (canShare) {
+                        PopupMenuItem(
+                            icon = Icons.AutoMirrored.Rounded.AddToHomeScreen,
+                            label = stringResource(R.string.menu_add_to_homescreen),
+                            onClick = {
+                                onDismiss()
+                                onAddToHomeScreen()
+                            },
+                        )
+                    }
+                }
+                ChromeItem.SHARE -> {
+                    if (canShare) {
+                        PopupMenuItem(
+                            icon = Icons.Rounded.Share,
+                            label = stringResource(R.string.menu_share),
+                            onClick = {
+                                onDismiss()
+                                onShare()
+                            },
+                        )
+                    }
+                }
+                ChromeItem.COPY_LINK -> {
+                    if (canShare) {
+                        PopupMenuItem(
+                            icon = Icons.Rounded.ContentCopy,
+                            label = stringResource(R.string.menu_copy_link),
+                            onClick = {
+                                onDismiss()
+                                onCopyLink()
+                            },
+                        )
+                    }
+                }
+                ChromeItem.HIDE_CHROME -> {
+                    PopupMenuItem(
+                        icon = Icons.Rounded.ExpandMore,
+                        label = stringResource(R.string.menu_hide_chrome),
+                        onClick = {
+                            onDismiss()
+                            onHideChrome()
+                        },
+                    )
+                }
+                ChromeItem.SETTINGS -> {
+                    PopupMenuItem(
+                        icon = Icons.Rounded.Settings,
+                        label = stringResource(R.string.menu_settings),
+                        onClick = {
+                            onDismiss()
+                            onSettings()
+                        },
+                    )
+                }
+                ChromeItem.ADDRESS, ChromeItem.MENU -> Unit
+            }
         }
-        PopupMenuItem(
-            icon = Icons.Rounded.ExpandMore,
-            label = stringResource(R.string.menu_hide_chrome),
-            onClick = {
-                onDismiss()
-                onHideChrome()
-            },
-        )
-        PopupMenuItem(
-            icon = Icons.Rounded.Settings,
-            label = stringResource(R.string.menu_settings),
-            onClick = {
-                onDismiss()
-                onSettings()
-            },
-        )
     }
 }
 
@@ -304,6 +452,7 @@ fun ChromePopupMenu(
 internal fun PopupSurface(
     chromeTheme: ChromeTheme,
     modifier: Modifier = Modifier,
+    arrowOnLeft: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
@@ -315,6 +464,7 @@ internal fun PopupSurface(
             arrowWidth = BUBBLE_ARROW_WIDTH,
             arrowHeight = 10.dp,
             arrowOffsetFromRight = BUBBLE_ARROW_OFFSET_FROM_RIGHT,
+            arrowOnLeft = arrowOnLeft,
         )
         ChromeTheme.LIQUID_GLASS -> RoundedCornerShape(24.dp)
         ChromeTheme.ACRYLIC, ChromeTheme.MATERIAL -> RoundedCornerShape(16.dp)

@@ -66,13 +66,15 @@ class HistoryStore internal constructor(private val file: File) {
 
     fun remove(url: String) {
         synchronized(lock) {
+            val prevSize = log.entries.size
             log.remove(url)
-            publish()
+            if (log.entries.size != prevSize) publish()
         }
     }
 
     fun clear() {
         synchronized(lock) {
+            if (log.entries.isEmpty()) return
             log.clear()
             publish()
         }

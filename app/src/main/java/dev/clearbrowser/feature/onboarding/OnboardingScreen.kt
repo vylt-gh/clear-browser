@@ -653,9 +653,8 @@ private fun DummyChromePreview(
             val currentWidth = lerpDp(handleSize, expandedWidth, progress)
             val currentOffset = lerpDp(animatedHandleOffset, 0.dp, progress)
 
-            val targetOffsetY = if (hideHandle) lerpDp(handleSize + 24.dp, 0.dp, progress) else 0.dp
             val animatedOffsetY by animateDpAsState(
-                targetValue = targetOffsetY,
+                targetValue = if (!hideHandle || isExpanded) 0.dp else handleSize + 24.dp,
                 animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 320f),
                 label = "dummy_hide_offset",
             )
@@ -802,7 +801,11 @@ private fun DummyChromePreview(
                                 )
                                 Text(
                                     text = "clearbrowser.dev",
-                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                    style = if (chromeTheme == ChromeTheme.LIQUID_GLASS) {
+                                        MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp)
+                                    } else {
+                                        MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp)
+                                    },
                                     color = colorScheme.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,

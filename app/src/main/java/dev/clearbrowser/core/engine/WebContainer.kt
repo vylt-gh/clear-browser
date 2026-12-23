@@ -192,9 +192,11 @@ class WebContainer(context: Context) : FrameLayout(context) {
                 if (event.getPointerId(pointerIndex) == activePointerId) {
                     val newIndex = if (pointerIndex == 0) 1 else 0
                     if (newIndex < event.pointerCount) {
+                        val oldIndex = event.findPointerIndex(activePointerId)
+                        val carriedDy = if (isPulling && oldIndex >= 0) event.getY(oldIndex) - downY else 0f
                         activePointerId = event.getPointerId(newIndex)
                         downX = event.getX(newIndex)
-                        downY = event.getY(newIndex)
+                        downY = event.getY(newIndex) - carriedDy
                     }
                 }
             }

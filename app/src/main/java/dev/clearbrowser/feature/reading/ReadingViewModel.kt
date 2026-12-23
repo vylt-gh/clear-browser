@@ -96,6 +96,8 @@ data class ReadingUiState(
     val reloadPopupVisible: Boolean = false,
     /** Whether the full settings bottom sheet is open. */
     val settingsVisible: Boolean = false,
+    /** Whether the interactive drag-and-drop chrome customizer is open. */
+    val chromeCustomizerVisible: Boolean = false,
     /** Whether the extensions management sheet is open. */
     val extensionsVisible: Boolean = false,
     /** Active context menu info for long-pressed link/image element. */
@@ -261,7 +263,8 @@ class ReadingViewModel(
 
     fun onHostDestroyed(finishing: Boolean) {
         val wasIncognito = engineProfile.isIncognito
-        runCatching { persistSession() }
+        // onStop() already ran the bounded persist; submit non-blocking here to avoid double main-thread stalls.
+        runCatching { persistSession(await = false) }
         suggestionsJob?.cancel()
         if (finishing) {
             faviconGeneration++
@@ -286,6 +289,7 @@ class ReadingViewModel(
             pendingUrl = null
             pendingUrlTabId = null
             backdropBlurFlow.value = null
+            suggestionsBackdropFlow.value = null
             engineProfile = BrowserProfile.DEFAULT
             _state.value = _state.value.copy(
                 url = ABOUT_NEWTAB,
@@ -300,6 +304,21 @@ class ReadingViewModel(
                 extensionPopup = null,
                 searchSuggestions = emptyList(),
                 findInPageVisible = false,
+                tabsVisible = false,
+                settingsVisible = false,
+                chromeCustomizerVisible = false,
+                extensionsVisible = false,
+                libraryTab = null,
+                menuPopupVisible = false,
+                reloadPopupVisible = false,
+                onboardingVisible = false,
+                importedBookmarksCount = null,
+                scrollAtTop = true,
+                canGoBack = false,
+                canGoForward = false,
+                isBookmarked = false,
+                loadState = LoadState.IDLE,
+                secure = true,
                 isFullscreen = false,
                 topBarColor = null,
             )
@@ -328,8 +347,11 @@ class ReadingViewModel(
      * Kept out of [ReadingUiState] to avoid triggering full-screen recompositions at 35fps
      * during active scroll.
      */
-    private val backdropBlurFlow = MutableStateFlow<androidx.compose.ui.graphics.ImageBitmap?>(null)
-    val backdropBlur: StateFlow<androidx.compose.ui.graphics.ImageBitmap?> = backdropBlurFlow.asStateFlow()
+    private val backdropBlurFlow = MutableStateFlow<dev.clearbrowser.core.engine.BackdropSample?>(null)
+    val backdropBlur: StateFlow<dev.clearbrowser.core.engine.BackdropSample?> = backdropBlurFlow.asStateFlow()
+
+    private val suggestionsBackdropFlow = MutableStateFlow<dev.clearbrowser.core.engine.BackdropSample?>(null)
+    val suggestionsBackdrop: StateFlow<dev.clearbrowser.core.engine.BackdropSample?> = suggestionsBackdropFlow.asStateFlow()
 
     /**
      * The system colour scheme, as the Activity reports it.
@@ -388,12 +410,18 @@ class ReadingViewModel(
     init {
         viewModelScope.launch {
             settingsStore.state.collect { settings ->
-                val themeChanged = _state.value.settings.chromeTheme != settings.chromeTheme
+                val prevSettings = _state.value.settings
+                val themeChanged = prevSettings.chromeTheme != settings.chromeTheme
+                val zoomChanged = prevSettings.textZoom != settings.textZoom
                 _state.value = _state.value.copy(settings = settings)
-                applyTextZoom(settings.textZoom)
+                if (zoomChanged) {
+                    applyTextZoom(settings.textZoom)
+                }
                 if (themeChanged) {
                     if (settings.chromeTheme == dev.clearbrowser.core.data.ChromeTheme.MATERIAL) {
                         backdropBlurFlow.value = null
+                        suggestionsBackdropFlow.value = null
+                        engineForActive()?.syncBackdropSampling()
                     } else {
                         engineForActive()?.sampleChromeBackdrop()
                     }
@@ -723,6 +751,14 @@ class ReadingViewModel(
         }
     }
 
+    fun onHostResumed() {
+        engineForActive()?.setHostResumed(true)
+    }
+
+    fun onHostPaused() {
+        engineForActive()?.setHostResumed(false)
+    }
+
     fun openTabs() {
         // Switcher and menu are both full sheets, and the omnibox has the
         // keyboard: only one of the three can be up at a time, so opening this
@@ -736,6 +772,7 @@ class ReadingViewModel(
             menuPopupVisible = false,
             reloadPopupVisible = false,
             settingsVisible = false,
+            chromeCustomizerVisible = false,
             extensionsVisible = false,
         )
         loadFaviconsForTabs(_state.value.tabs)
@@ -907,26 +944,56 @@ class ReadingViewModel(
      * forces the in-memory jar to disk, so flushing a private profile would
      * achieve precisely what the private profile was created to avoid.
      */
-    fun persistSession() {
-        historyStore?.flush()
-        bookmarkStore?.flush()
-        if (engineProfile.isIncognito) return
-        engines.values.firstOrNull()?.let { runCatching { it.flushCookies() } }
-        saveScroll(strip.activeId)
+    private val sessionWriteQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val pendingSessionSnapshot = java.util.concurrent.atomic.AtomicReference<dev.clearbrowser.core.data.SessionState?>(null)
+    private val sessionPersistExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ClearBrowser-SessionIO").apply { isDaemon = true }
+    }
 
+    fun persistSession(await: Boolean = true) {
+        val savePrivate = engineProfile.isIncognito
         var active = 0
-        val nonPrivateTabs = strip.tabs.filterNot { it.isPrivate }
-        val saved = nonPrivateTabs.mapIndexed { index, tab ->
-            if (tab.id == strip.activeId) active = index
-            SavedTab(url = tab.url, title = tab.title, scrollY = tab.scrollY)
-        }
-        sessionStore.save(
+        val savedSnapshot = if (!savePrivate) {
+            engines.values.firstOrNull()?.let { runCatching { it.flushCookies() } }
+            saveScroll(strip.activeId)
+            val nonPrivateTabs = strip.tabs.filterNot { it.isPrivate }
+            val saved = nonPrivateTabs.mapIndexed { index, tab ->
+                if (tab.id == strip.activeId) active = index
+                SavedTab(url = tab.url, title = tab.title, scrollY = tab.scrollY)
+            }
             dev.clearbrowser.core.data.SessionState(
                 tabs = saved,
                 activeIndex = active,
                 savedAtMillis = System.currentTimeMillis(),
-            ),
-        )
+            )
+        } else {
+            null
+        }
+        if (savedSnapshot != null) {
+            pendingSessionSnapshot.set(savedSnapshot)
+        }
+        val hist = historyStore
+        val bms = bookmarkStore
+        val qd = quickDialStore
+        val sp = sitePermissionStore
+        if (sessionPersistExecutor.isShutdown) return
+        val writeTask = Runnable {
+            sessionWriteQueued.set(false)
+            runCatching { hist?.flush() }
+            runCatching { bms?.flush() }
+            runCatching { qd?.flush() }
+            runCatching { sp?.flush() }
+            pendingSessionSnapshot.getAndSet(null)?.let { snap ->
+                runCatching { sessionStore.save(snap) }
+            }
+        }
+        if (await) {
+            runCatching {
+                sessionPersistExecutor.submit(writeTask).get(400, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }
+        } else if (sessionWriteQueued.compareAndSet(false, true)) {
+            runCatching { sessionPersistExecutor.execute(writeTask) }
+        }
     }
 
     /**
@@ -1089,6 +1156,7 @@ class ReadingViewModel(
             tabs = strip.summaries(),
         )
         backdropBlurFlow.value = null
+        suggestionsBackdropFlow.value = null
     }
 
     fun goForward(): Boolean {
@@ -1152,6 +1220,16 @@ class ReadingViewModel(
         // the shared container, so a tab that is detached now still needs them
         // when it comes back.
         engines.values.forEach { runCatching { it.reserveChromeBounds(bounds) } }
+    }
+
+    fun updateSuggestionsBounds(bounds: android.graphics.RectF?) {
+        if (bounds == null) {
+            suggestionsBackdropFlow.value = null
+            engineForActive()?.sampleSuggestionsBackdrop(null)
+            return
+        }
+        if (_state.value.settings.chromeTheme == dev.clearbrowser.core.data.ChromeTheme.MATERIAL) return
+        engineForActive()?.sampleSuggestionsBackdrop(bounds)
     }
 
     fun setDesktopSite(enabled: Boolean) {
@@ -1303,7 +1381,7 @@ class ReadingViewModel(
                 .take(5)
                 .map { dev.clearbrowser.core.data.SearchSuggestion.Query(it) }
 
-            if (!kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]!!.isActive ||
+            if (kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive != true ||
                 _state.value.chromeMode != ChromeMode.EXPANDED ||
                 _state.value.incognito
             ) {
@@ -1328,6 +1406,7 @@ class ReadingViewModel(
         _state.value = _state.value.copy(
             menuPopupVisible = !current,
             settingsVisible = false,
+            chromeCustomizerVisible = false,
             extensionsVisible = false,
             reloadPopupVisible = false,
         )
@@ -1337,6 +1416,7 @@ class ReadingViewModel(
         _state.value = _state.value.copy(
             menuPopupVisible = true,
             settingsVisible = false,
+            chromeCustomizerVisible = false,
             extensionsVisible = false,
             reloadPopupVisible = false,
         )
@@ -1384,7 +1464,9 @@ class ReadingViewModel(
     fun openSettings() {
         _state.value = _state.value.copy(
             settingsVisible = true,
+            chromeCustomizerVisible = false,
             menuPopupVisible = false,
+            reloadPopupVisible = false,
             extensionsVisible = false,
             libraryTab = null,
             tabsVisible = false,
@@ -1397,11 +1479,31 @@ class ReadingViewModel(
         }
     }
 
+    fun openChromeCustomizer() {
+        _state.value = _state.value.copy(
+            chromeCustomizerVisible = true,
+            settingsVisible = false,
+            menuPopupVisible = false,
+            reloadPopupVisible = false,
+            extensionsVisible = false,
+            libraryTab = null,
+            tabsVisible = false,
+        )
+    }
+
+    fun closeChromeCustomizer() {
+        if (_state.value.chromeCustomizerVisible) {
+            _state.value = _state.value.copy(chromeCustomizerVisible = false)
+        }
+    }
+
     fun openOnboarding() {
         _state.value = _state.value.copy(
             onboardingVisible = true,
             settingsVisible = false,
+            chromeCustomizerVisible = false,
             menuPopupVisible = false,
+            reloadPopupVisible = false,
             extensionsVisible = false,
             libraryTab = null,
             tabsVisible = false,
@@ -1419,7 +1521,9 @@ class ReadingViewModel(
         _state.value = _state.value.copy(
             extensionsVisible = true,
             menuPopupVisible = false,
+            reloadPopupVisible = false,
             settingsVisible = false,
+            chromeCustomizerVisible = false,
             libraryTab = null,
             tabsVisible = false,
         )
@@ -1791,16 +1895,31 @@ class ReadingViewModel(
          * visible surface behind the chrome is the browser's own new tab
          * page, and the chrome has a colour for that already.
          */
-        override fun onBackdropBlurSampled(bitmap: androidx.compose.ui.graphics.ImageBitmap) {
+        override fun onBackdropBlurSampled(sample: dev.clearbrowser.core.engine.BackdropSample?) {
             if (!isActive) return
-            if (_state.value.isStartPage) return
-            backdropBlurFlow.value = bitmap
+            if (sample != null && _state.value.isStartPage) return
+            backdropBlurFlow.value = sample
+        }
+
+        override fun onSuggestionsBackdropSampled(sample: dev.clearbrowser.core.engine.BackdropSample?) {
+            if (!isActive) return
+            if (sample != null && _state.value.isStartPage) return
+            suggestionsBackdropFlow.value = sample
         }
 
         override fun onFullScreenChanged(fullScreen: Boolean) {
             if (!isActive) return
-            if (fullScreen) reserveChromeBounds(null)
-            _state.value = _state.value.copy(isFullscreen = fullScreen)
+            if (fullScreen) {
+                reserveChromeBounds(null)
+                engineForActive()?.sampleSuggestionsBackdrop(null)
+                _state.value = _state.value.copy(
+                    isFullscreen = true,
+                    menuPopupVisible = false,
+                    reloadPopupVisible = false,
+                )
+            } else {
+                _state.value = _state.value.copy(isFullscreen = false)
+            }
         }
 
         override fun onFindResult(activeMatch: Int, totalMatches: Int) {
@@ -1967,6 +2086,7 @@ class ReadingViewModel(
                 topBarColor = null,
             )
             backdropBlurFlow.value = null
+            suggestionsBackdropFlow.value = null
         }
     }
 
@@ -1976,16 +2096,21 @@ class ReadingViewModel(
         // Never yank the chrome out from under something being typed into or
         // read in a sheet.
         if (mode == ChromeMode.EXPANDED || mode == ChromeMode.OVERLAID) return
-        if (_state.value.tabsVisible) return
-        // A sheet covers the page, so whatever is scrolling is not something the
-        // user is reading; hiding the chrome behind it would only mean the
-        // controls are gone when the sheet closes.
-        if (_state.value.libraryTab != null) return
-        // Do not hide chrome while reading at or near the top of the page.
-        if (_state.value.scrollAtTop) return
+        val current = _state.value
+        if (current.tabsVisible ||
+            current.libraryTab != null ||
+            current.settingsVisible ||
+            current.extensionsVisible ||
+            current.chromeCustomizerVisible ||
+            current.extensionPopup != null ||
+            current.contextMenu != null ||
+            current.onboardingVisible ||
+            current.scrollAtTop
+        ) return
         _state.value = _state.value.copy(
             chromeMode = ChromeMode.READING,
             temporaryHandle = false,
+            menuPopupVisible = false,
             reloadPopupVisible = false,
         )
     }
@@ -2055,6 +2180,7 @@ class ReadingViewModel(
             runCatching { previousDialog.onDismiss() }
         }
         backdropBlurFlow.value = null
+        suggestionsBackdropFlow.value = null
         if (!isBlank) {
             engine?.sampleChromeBackdrop()
         }
@@ -2209,7 +2335,9 @@ class ReadingViewModel(
             chromeMode = ChromeMode.SUMMONED,
             tabsVisible = false,
             menuPopupVisible = false,
+            reloadPopupVisible = false,
             settingsVisible = false,
+            chromeCustomizerVisible = false,
             extensionsVisible = false,
         )
         if (tab == LibraryTab.DOWNLOADS) {
@@ -2325,6 +2453,7 @@ class ReadingViewModel(
         dismissPendingDialog()
         closeExtensionPopup()
         destroyAllEngines()
+        sessionPersistExecutor.shutdown()
         super.onCleared()
     }
 

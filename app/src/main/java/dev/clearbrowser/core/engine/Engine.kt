@@ -157,6 +157,15 @@ interface Engine {
 
     /** Request a backdrop blur sample of the page area behind the chrome. */
     fun sampleChromeBackdrop() = Unit
+
+    /** Request or clear a backdrop sample for the floating suggestions card. */
+    fun sampleSuggestionsBackdrop(boundsInWindow: android.graphics.RectF?) = Unit
+
+    /** Notify the engine of host lifecycle resume/pause for live backdrop sampling. */
+    fun setHostResumed(resumed: Boolean) = Unit
+
+    /** Re-evaluate whether continuous live backdrop sampling should run. */
+    fun syncBackdropSampling() = Unit
 }
 
 /**
@@ -218,8 +227,10 @@ interface EngineListener {
      */
     fun onTopBarColorSampled(color: Int, isLight: Boolean) = Unit
 
-    /** Blurred backdrop sample of the page area behind the chrome. */
-    fun onBackdropBlurSampled(bitmap: androidx.compose.ui.graphics.ImageBitmap) = Unit
+    /** Backdrop sample (pixels + window-space rect) behind the chrome bar. */
+    fun onBackdropBlurSampled(sample: BackdropSample?) = Unit
+
+    fun onSuggestionsBackdropSampled(sample: BackdropSample?) = Unit
 
     /** HTML5 video or element entered or exited fullscreen mode. */
     fun onFullScreenChanged(fullScreen: Boolean) = Unit

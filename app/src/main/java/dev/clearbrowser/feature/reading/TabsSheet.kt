@@ -179,7 +179,7 @@ private fun TabRow(
         } else {
             authority.substringBefore(':')
         }
-        rawHost.removePrefix("www.")
+        if (rawHost.startsWith("www.", ignoreCase = true)) rawHost.substring(4) else rawHost
     }
     val title = tab.title.ifBlank {
         when {

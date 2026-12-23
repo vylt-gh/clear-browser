@@ -7,6 +7,7 @@ import android.os.Looper
 import android.util.Log
 import android.view.PixelCopy
 import android.view.View
+import java.lang.ref.WeakReference
 
 /**
  * Samples the top region of the webpage on page load using [PixelCopy],
@@ -24,18 +25,23 @@ class TopBarSampler(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val workerHandler = SamplerWorker.handler
 
-    @Volatile
+    private val stateLock = Any()
     private var isSampling = false
-
-    @Volatile
     private var generation = 0L
-
     private var lastSampledUrl: String? = null
+    private var pendingRoot: WeakReference<View>? = null
+    private var pendingUrl: String? = null
+    private var pendingForce = false
 
     fun reset() {
-        generation++
-        lastSampledUrl = null
         mainHandler.removeCallbacksAndMessages(null)
+        synchronized(stateLock) {
+            generation++
+            lastSampledUrl = null
+            pendingRoot = null
+            pendingUrl = null
+            pendingForce = false
+        }
     }
 
     /**
@@ -44,22 +50,36 @@ class TopBarSampler(
      */
     fun sample(root: View, url: String?, force: Boolean = false) {
         if (url.isNullOrBlank() || url == ABOUT_BLANK) return
-        if (!force && url == lastSampledUrl) return
-        if (isSampling) return
+        val reqGen: Long
+        synchronized(stateLock) {
+            if (!force && url == lastSampledUrl) return
+            if (isSampling) {
+                pendingRoot = WeakReference(root)
+                pendingUrl = url
+                pendingForce = force
+                return
+            }
+            reqGen = generation
+            isSampling = true
+        }
 
-        val surfaceView = findVisibleSurfaceView(root) ?: return
-        val surface = surfaceView.holder.surface
-        if (surface == null || !surface.isValid) return
+        val surfaceView = findVisibleSurfaceView(root)
+        val surface = surfaceView?.holder?.surface
+        if (surfaceView == null || surface == null || !surface.isValid) {
+            finishSampling()
+            return
+        }
         val width = surfaceView.width
         val height = surfaceView.height
-        if (width <= 0 || height <= 0) return
+        if (width <= 0 || height <= 0) {
+            finishSampling()
+            return
+        }
 
-        val reqGen = generation
         val sampleHeight = 24.coerceAtMost(height)
         val srcRect = Rect(0, 0, width, sampleHeight)
 
         var bmp: Bitmap? = null
-        isSampling = true
         try {
             // Downscale straight in PixelCopy instead of allocating a full-width ARGB_8888 bitmap.
             bmp = Bitmap.createBitmap(SAMPLE_W, SAMPLE_H, Bitmap.Config.ARGB_8888)
@@ -70,12 +90,20 @@ class TopBarSampler(
                 targetBmp,
                 { result ->
                     try {
-                        if (result == PixelCopy.SUCCESS && reqGen == generation) {
+                        val valid = synchronized(stateLock) { reqGen == generation }
+                        if (result == PixelCopy.SUCCESS && valid) {
                             val analysis = analyzeTopBarColor(targetBmp)
                             if (analysis != null) {
                                 mainHandler.post {
-                                    if (reqGen == generation) {
-                                        lastSampledUrl = url
+                                    val stillValid = synchronized(stateLock) {
+                                        if (reqGen == generation) {
+                                            lastSampledUrl = url
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    if (stillValid) {
                                         onColorSampled(analysis.color, analysis.isLight)
                                     }
                                 }
@@ -85,15 +113,33 @@ class TopBarSampler(
                         Log.w(TAG, "Top bar color analysis failed", e)
                     } finally {
                         targetBmp.recycle()
-                        isSampling = false
+                        finishSampling()
                     }
                 },
                 workerHandler,
             )
         } catch (e: Exception) {
             bmp?.recycle()
-            isSampling = false
+            finishSampling()
             Log.w(TAG, "TopBarSampler PixelCopy failed", e)
+        }
+    }
+
+    private fun finishSampling() {
+        val nextRoot: View?
+        val nextUrl: String?
+        val nextForce: Boolean
+        synchronized(stateLock) {
+            isSampling = false
+            nextRoot = pendingRoot?.get()
+            nextUrl = pendingUrl
+            nextForce = pendingForce
+            pendingRoot = null
+            pendingUrl = null
+            pendingForce = false
+        }
+        if (nextRoot != null && !nextUrl.isNullOrBlank()) {
+            mainHandler.post { sample(nextRoot, nextUrl, nextForce) }
         }
     }
 

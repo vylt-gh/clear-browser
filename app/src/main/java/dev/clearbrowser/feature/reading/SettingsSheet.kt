@@ -66,7 +66,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -82,6 +85,7 @@ import dev.clearbrowser.R
 import dev.clearbrowser.core.data.AppTheme
 import dev.clearbrowser.core.data.ChromePosition
 import dev.clearbrowser.core.data.ChromeTheme
+import dev.clearbrowser.core.data.MinimizedChromeStyle
 import dev.clearbrowser.core.data.SearchEngine
 import dev.clearbrowser.core.data.WebTheme
 
@@ -112,6 +116,11 @@ fun SettingsSheet(
     onWebThemeChange: (WebTheme) -> Unit,
     onTextZoomChange: (Int) -> Unit = {},
     onChromeThemeChange: (ChromeTheme) -> Unit = {},
+    onLiquidGlassBlurChange: (Int) -> Unit = {},
+    onCompactChromeWidthChange: (Boolean) -> Unit = {},
+    onMinimizedChromeStyleChange: (MinimizedChromeStyle) -> Unit = {},
+    onSwipeUpForMenuChange: (Boolean) -> Unit = {},
+    onOpenChromeCustomizer: () -> Unit = {},
     onHideHandleChange: (Boolean) -> Unit = {},
     onPullToRefreshChange: (Boolean) -> Unit = {},
     onCanopyDownloadsChange: (Boolean) -> Unit = {},
@@ -248,6 +257,35 @@ fun SettingsSheet(
                             ChromeThemeControl(
                                 selected = settings.chromeTheme,
                                 onSelect = onChromeThemeChange,
+                            )
+                            AnimatedVisibility(visible = settings.chromeTheme == ChromeTheme.LIQUID_GLASS) {
+                                LiquidGlassBlurControl(
+                                    amount = settings.liquidGlassBlur,
+                                    onAmountChange = onLiquidGlassBlurChange,
+                                )
+                            }
+                            Spacer(modifier = Modifier.padding(top = 6.dp))
+                            SettingsCategoryRow(
+                                icon = Icons.Rounded.Tune,
+                                title = stringResource(R.string.menu_customize_chrome),
+                                subtitle = stringResource(R.string.menu_customize_chrome_subtitle),
+                                onClick = onOpenChromeCustomizer,
+                            )
+                            SwitchRow(
+                                title = stringResource(R.string.menu_compact_chrome_width),
+                                subtitle = stringResource(R.string.menu_compact_chrome_width_subtitle),
+                                checked = settings.compactChromeWidth,
+                                onCheckedChange = onCompactChromeWidthChange,
+                            )
+                            SwitchRow(
+                                title = stringResource(R.string.menu_swipe_up_menu),
+                                subtitle = stringResource(R.string.menu_swipe_up_menu_subtitle),
+                                checked = settings.swipeUpForMenu,
+                                onCheckedChange = onSwipeUpForMenuChange,
+                            )
+                            MinimizedChromeStyleControl(
+                                selected = settings.minimizedChromeStyle,
+                                onSelect = onMinimizedChromeStyleChange,
                             )
                             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                             AppThemeControl(
@@ -808,6 +846,107 @@ internal fun ChromeThemeSelectorGrid(
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MinimizedChromeStyleControl(
+    selected: MinimizedChromeStyle,
+    onSelect: (MinimizedChromeStyle) -> Unit,
+) {
+    Column(modifier = Modifier.padding(top = 6.dp)) {
+        Text(
+            text = stringResource(R.string.menu_minimized_style),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+            text = stringResource(R.string.menu_minimized_style_subtitle),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        SingleChoiceSegmentedButtonRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp),
+        ) {
+            MinimizedChromeStyle.entries.forEachIndexed { index, style ->
+                SegmentedButton(
+                    selected = selected == style,
+                    onClick = { onSelect(style) },
+                    shape = SegmentedButtonDefaults.itemShape(
+                        index = index,
+                        count = MinimizedChromeStyle.entries.size,
+                    ),
+                    icon = {},
+                    label = {
+                        Text(
+                            text = when (style) {
+                                MinimizedChromeStyle.HANDLE -> stringResource(R.string.minimized_style_handle)
+                                MinimizedChromeStyle.SAFARI_BAR -> stringResource(R.string.minimized_style_safari)
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiquidGlassBlurControl(
+    amount: Int,
+    onAmountChange: (Int) -> Unit,
+) {
+    var sliderValue by remember { mutableFloatStateOf(amount.toFloat()) }
+    var isDragging by remember { mutableStateOf(false) }
+    var lastDispatchMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(amount) {
+        if (!isDragging) sliderValue = amount.toFloat()
+    }
+    Column(modifier = Modifier.padding(top = 12.dp, bottom = 4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.menu_liquid_glass_blur),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = "${kotlin.math.round(sliderValue).toInt()}%",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        Text(
+            text = stringResource(R.string.menu_liquid_glass_blur_subtitle),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        androidx.compose.material3.Slider(
+            value = sliderValue,
+            onValueChange = { raw ->
+                isDragging = true
+                sliderValue = raw
+                val now = android.os.SystemClock.uptimeMillis()
+                if (now - lastDispatchMs >= 48L) {
+                    lastDispatchMs = now
+                    onAmountChange(kotlin.math.round(raw).toInt())
+                }
+            },
+            onValueChangeFinished = {
+                isDragging = false
+                onAmountChange(kotlin.math.round(sliderValue).toInt())
+            },
+            valueRange = dev.clearbrowser.core.data.SettingsStore.MIN_LIQUID_GLASS_BLUR.toFloat()..
+                dev.clearbrowser.core.data.SettingsStore.MAX_LIQUID_GLASS_BLUR.toFloat(),
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
