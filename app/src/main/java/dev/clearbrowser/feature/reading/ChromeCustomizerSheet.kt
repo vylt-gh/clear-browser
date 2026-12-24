@@ -207,7 +207,7 @@ fun ChromeCustomizerOverlay(
     chromeTheme: ChromeTheme,
     appTheme: AppTheme,
     compactChromeWidth: Boolean,
-    swipeUpForMenu: Boolean = true,
+    swipeUpForMenu: Boolean = false,
     tabCount: Int,
     onLayoutChange: (List<ChromeItem>) -> Unit,
     onQuickMenuLayoutsChange: (List<ChromeItem>, List<ChromeItem>) -> Unit = { _, _ -> },

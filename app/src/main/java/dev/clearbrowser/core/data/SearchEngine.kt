@@ -22,7 +22,7 @@ import java.net.URLEncoder
  * because a browser that markets itself on privacy should not make the user
  * go hunting for a search engine that does not log them.
  *
- * [KAGI] is the default. It is the one this browser was asked to ship with.
+ * [DUCKDUCKGO] is the default. It is the one this browser was asked to ship with.
  */
 enum class SearchEngine(
     /**

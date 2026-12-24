@@ -67,12 +67,12 @@ data class BrowserSettings(
     /**
      * Where a typed word goes when it is not a host.
      *
-     * Defaults to [SearchEngine.KAGI]. This is the one setting that decides who
+     * Defaults to [SearchEngine.DUCKDUCKGO]. This is the one setting that decides who
      * sees every question the user did not want to type into a search box, so
      * it is a choice rather than a hidden default, and the menu says which one
      * is in force.
      */
-    val searchEngine: SearchEngine = SearchEngine.KAGI,
+    val searchEngine: SearchEngine = SearchEngine.DUCKDUCKGO,
 
     /** Preferred color scheme for the browser interface and chrome. */
     val appTheme: AppTheme = AppTheme.SYSTEM,
@@ -107,8 +107,8 @@ data class BrowserSettings(
     /** Appearance of the collapsed chrome when reading (orb handle vs Safari-style mini URL pill). */
     val minimizedChromeStyle: MinimizedChromeStyle = MinimizedChromeStyle.HANDLE,
 
-    /** Whether swiping up on the bottom chrome bar opens the quick menu. */
-    val swipeUpForMenu: Boolean = true,
+    /** Whether swiping up on the bottom chrome bar opens the quick menu instead of the three-dots button. */
+    val swipeUpForMenu: Boolean = false,
 
     /** Whether to completely hide the collapsed handle when reading. */
     val hideHandle: Boolean = false,
@@ -303,7 +303,7 @@ class SettingsStore(context: Context) {
             dynamicColor = prefs.getBoolean(KEY_DYNAMIC, true),
             searchEngine = prefs.getString(KEY_SEARCH_ENGINE, null)
                 ?.let { runCatching { SearchEngine.valueOf(it) }.getOrNull() }
-                ?: SearchEngine.KAGI,
+                ?: SearchEngine.DUCKDUCKGO,
             appTheme = prefs.getString(KEY_APP_THEME, null)
                 ?.let { runCatching { AppTheme.valueOf(it) }.getOrNull() }
                 ?: AppTheme.SYSTEM,
@@ -323,7 +323,7 @@ class SettingsStore(context: Context) {
             minimizedChromeStyle = prefs.getString(KEY_MINIMIZED_CHROME_STYLE, null)
                 ?.let { runCatching { MinimizedChromeStyle.valueOf(it) }.getOrNull() }
                 ?: MinimizedChromeStyle.HANDLE,
-            swipeUpForMenu = prefs.getBoolean(KEY_SWIPE_UP_FOR_MENU, true),
+            swipeUpForMenu = prefs.getBoolean(KEY_SWIPE_UP_FOR_MENU, false),
             hideHandle = prefs.getBoolean(KEY_HIDE_HANDLE, false),
             pullToRefresh = prefs.getBoolean(KEY_PULL_TO_REFRESH, true),
             canopyDownloads = prefs.getBoolean(KEY_CANOPY_DOWNLOADS, true),

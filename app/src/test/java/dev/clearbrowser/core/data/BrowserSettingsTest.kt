@@ -190,14 +190,20 @@ class BrowserSettingsTest {
     }
 
     @Test
-    fun defaultSwipeUpForMenuIsTrue() {
+    fun defaultSearchEngineIsDuckDuckGo() {
         val settings = BrowserSettings()
-        assertEquals(true, settings.swipeUpForMenu)
+        assertEquals(SearchEngine.DUCKDUCKGO, settings.searchEngine)
+    }
+
+    @Test
+    fun defaultSwipeUpForMenuIsFalse() {
+        val settings = BrowserSettings()
+        assertEquals(false, settings.swipeUpForMenu)
     }
 
     @Test
     fun customSwipeUpForMenuIsRetained() {
-        val settings = BrowserSettings(swipeUpForMenu = false)
-        assertEquals(false, settings.swipeUpForMenu)
+        val settings = BrowserSettings(swipeUpForMenu = true)
+        assertEquals(true, settings.swipeUpForMenu)
     }
 }
