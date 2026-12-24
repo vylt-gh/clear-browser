@@ -17,6 +17,8 @@
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat" alt="License: MIT" />
 </p>
 
+![VIBE-CODED PROJECT](https://github.com/user-attachments/assets/1c8b6895-cbd5-4a23-abf1-683a2427ae5f)
+
 ---
 
 **Clear** is a fast, distraction-free web browser for Android designed around a simple principle: **the webpage is the content, the browser is just the tool**. 
@@ -41,10 +43,6 @@ Built with Kotlin and Jetpack Compose and powered by Mozilla GeckoView, Clear pr
 <p align="center">
   <em>Floating Chrome &nbsp;•&nbsp; Anchored Action Menu &nbsp;•&nbsp; Live Bar Preview &nbsp;•&nbsp; Settings & Themes &nbsp;•&nbsp; Library & History</em>
 </p>
-
----
-
-![VIBE-CODED PROJECT](https://github.com/user-attachments/assets/1c8b6895-cbd5-4a23-abf1-683a2427ae5f)
 
 ---
 
