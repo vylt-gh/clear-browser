@@ -64,7 +64,7 @@ class QuickDialStore internal constructor(private val file: File) {
         val item = QuickDialItem(url = url, title = title)
         synchronized(lock) {
             val current = _items.value.toMutableList()
-            current.removeAll { it.url.equals(url, ignoreCase = true) }
+            current.removeAll { it.url == url }
             current.add(item)
             _items.value = current
             snapshotVersion++
@@ -75,17 +75,18 @@ class QuickDialStore internal constructor(private val file: File) {
 
     fun update(oldUrl: String, newRawUrl: String, newRawTitle: String): QuickDialItem? {
         val newUrl = normalizeQuickDialUrl(newRawUrl) ?: return null
+        val normalizedOld = normalizeQuickDialUrl(oldUrl) ?: oldUrl
         val newTitle = newRawTitle.trim().ifBlank { hostLabel(newUrl) }
         val item = QuickDialItem(url = newUrl, title = newTitle)
         synchronized(lock) {
             val current = _items.value.toMutableList()
-            val index = current.indexOfFirst { it.url.equals(oldUrl, ignoreCase = true) }
+            val index = current.indexOfFirst { it.url == normalizedOld }
             if (index >= 0) {
                 current.removeAt(index)
-                current.removeAll { it.url.equals(newUrl, ignoreCase = true) }
+                current.removeAll { it.url == newUrl }
                 current.add(index.coerceAtMost(current.size), item)
             } else {
-                current.removeAll { it.url.equals(newUrl, ignoreCase = true) }
+                current.removeAll { it.url == newUrl }
                 current.add(item)
             }
             _items.value = current
@@ -96,9 +97,10 @@ class QuickDialStore internal constructor(private val file: File) {
     }
 
     fun remove(url: String) {
+        val normalized = normalizeQuickDialUrl(url) ?: url
         val changed = synchronized(lock) {
             val prev = _items.value
-            val updated = prev.filterNot { it.url.equals(url, ignoreCase = true) }
+            val updated = prev.filterNot { it.url == normalized }
             if (updated.size == prev.size) {
                 false
             } else {
@@ -112,7 +114,7 @@ class QuickDialStore internal constructor(private val file: File) {
 
     private fun normalizeQuickDialUrl(raw: String): String? {
         val trimmed = raw.trim()
-        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return null
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() || it < ' ' }) return null
         val candidate = if (trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true)
         ) {
@@ -121,30 +123,48 @@ class QuickDialStore internal constructor(private val file: File) {
         } else {
             "https://$trimmed"
         }
-        val authority = candidate.substringAfter("://")
-            .substringBefore('/')
-            .substringBefore('?')
-            .substringBefore('#')
+        val scheme = candidate.substringBefore("://")
+        val rest = candidate.substringAfter("://")
+        val pathStart = rest.indexOfFirst { it == '/' || it == '\\' || it == '?' || it == '#' }
+        val authority = if (pathStart >= 0) rest.substring(0, pathStart) else rest
+        val suffix = if (pathStart >= 0) rest.substring(pathStart) else ""
         // Reject embedded credentials so plaintext user:pass@ is never persisted.
         if (authority.contains('@')) return null
-        val host = if (authority.startsWith("[")) {
+        val (host, rawPort) = if (authority.startsWith("[")) {
             val close = authority.indexOf(']')
             if (close < 0) return null
-            authority.substring(0, close + 1).lowercase()
+            val h = authority.substring(0, close + 1).lowercase()
+            val p = if (close + 1 < authority.length) {
+                if (authority[close + 1] != ':') return null
+                authority.substring(close + 2)
+            } else ""
+            h to p
         } else {
-            authority.substringBefore(':').lowercase()
+            authority.substringBefore(':').lowercase() to authority.substringAfter(':', "")
         }
-        val isIpv6 = host.startsWith("[") && host.endsWith("]") && host.length > 2
+        val defaultPort = if (scheme == "https") 443 else 80
+        val portPart = if (rawPort.isNotEmpty()) {
+            if (!rawPort.all { it in '0'..'9' }) return null
+            val parsed = rawPort.toIntOrNull() ?: return null
+            if (parsed !in 1..65535) return null
+            if (parsed == defaultPort) "" else ":$parsed"
+        } else ""
+        val ipv6Body = if (host.startsWith("[") && host.endsWith("]") && host.length > 2) {
+            host.substring(1, host.length - 1)
+        } else null
+        val isIpv6 = ipv6Body != null && ipv6Body.contains(':') &&
+            ipv6Body.all { it in '0'..'9' || it in 'a'..'f' || it == ':' || it == '.' }
         val isDomain = host.contains('.') && !host.startsWith('.') && !host.endsWith('.') && !host.contains("..")
         if (host.isBlank() || (!isDomain && !isIpv6 && host != "localhost")) {
             return null
         }
-        return candidate
+        return "$scheme://$host$portPart$suffix"
     }
 
     private fun hostLabel(url: String): String {
         val authority = url.substringAfter("://")
             .substringBefore('/')
+            .substringBefore('\\')
             .substringBefore('?')
             .substringBefore('#')
             .substringAfterLast('@')
@@ -168,7 +188,11 @@ class QuickDialStore internal constructor(private val file: File) {
                 val title = obj.optString(KEY_TITLE)
                 QuickDialItem(url = normalized, title = title.ifBlank { hostLabel(normalized) })
             }
-        }.getOrDefault(emptyList())
+        }.getOrElse {
+            android.util.Log.w("ClearBrowser", "Discarding corrupt quick dial file", it)
+            runCatching { AtomicJsonFile.delete(file) }
+            emptyList()
+        }
     }
 
     private fun writeToDisk(entries: List<QuickDialItem>): Boolean {

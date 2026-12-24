@@ -35,8 +35,8 @@ object BookmarkCodec {
     fun importFromHtmlOrJson(content: String): List<Bookmark> {
         val trimmed = content.trim()
         if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
-            val jsonList = parseJson(trimmed)
-            if (jsonList.isNotEmpty()) return jsonList
+            val jsonResult = parseJsonOrNull(trimmed)
+            if (jsonResult != null) return jsonResult
         }
         return parseHtml(trimmed)
     }
@@ -101,7 +101,7 @@ object BookmarkCodec {
         return result
     }
 
-    private fun parseJson(jsonString: String): List<Bookmark> {
+    private fun parseJsonOrNull(jsonString: String): List<Bookmark>? {
         return runCatching {
             val array = if (jsonString.startsWith("[")) {
                 JSONArray(jsonString)
@@ -117,7 +117,7 @@ object BookmarkCodec {
                 val createdAt = item.optLong("createdAt", item.optLong("createdAtMillis", System.currentTimeMillis()))
                 Bookmark(url = normalized, title = title, createdAtMillis = createdAt)
             }
-        }.getOrDefault(emptyList())
+        }.getOrNull()
     }
 
     private fun escapeHtml(text: String): String {
@@ -138,6 +138,7 @@ object BookmarkCodec {
                 hex.isNotEmpty() || dec.isNotEmpty() -> {
                     val codePoint = if (hex.isNotEmpty()) hex.toIntOrNull(16) else dec.toIntOrNull(10)
                     if (codePoint != null && Character.isValidCodePoint(codePoint) &&
+                        codePoint >= 0x20 && codePoint != 0x7F &&
                         (!Character.isBmpCodePoint(codePoint) || !Character.isSurrogate(codePoint.toChar()))
                     ) {
                         String(Character.toChars(codePoint))

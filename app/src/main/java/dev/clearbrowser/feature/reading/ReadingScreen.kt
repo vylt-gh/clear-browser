@@ -9,6 +9,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -165,6 +166,7 @@ fun ReadingScreen(
     onOpenChromeCustomizer: () -> Unit = {},
     onCloseChromeCustomizer: () -> Unit = {},
     onChromeLayoutChange: (List<dev.clearbrowser.core.data.ChromeItem>) -> Unit = {},
+    onQuickMenuLayoutsChange: (List<dev.clearbrowser.core.data.ChromeItem>, List<dev.clearbrowser.core.data.ChromeItem>) -> Unit = { _, _ -> },
     onResetChromeLayout: () -> Unit = {},
     onHideHandleChange: (Boolean) -> Unit = {},
     onPullToRefreshChange: (Boolean) -> Unit = {},
@@ -174,7 +176,6 @@ fun ReadingScreen(
     onToggleAutoAcceptPermission: (String, Boolean) -> Unit = { _, _ -> },
     onSharePage: () -> Unit = {},
     onCopyLink: () -> Unit = {},
-    onAddToHomeScreen: () -> Unit = {},
     onShareUrl: (String, String) -> Unit = { _, _ -> },
     onCopyUrl: (String) -> Unit = {},
     onCloseContextMenu: () -> Unit = {},
@@ -401,21 +402,37 @@ fun ReadingScreen(
             }
 
             val showScrim = (state.chromeMode == ChromeMode.EXPANDED || state.menuPopupVisible || state.reloadPopupVisible) && !state.isFullscreen
-            if (showScrim) {
-                val scrimAlpha = if (state.chromeMode == ChromeMode.EXPANDED) 0.28f else 0.16f
+            val targetScrimAlpha = when {
+                !showScrim -> 0f
+                state.chromeMode == ChromeMode.EXPANDED -> 0.28f
+                else -> 0.16f
+            }
+            val scrimAlpha by animateFloatAsState(
+                targetValue = targetScrimAlpha,
+                animationSpec = tween(durationMillis = 250),
+                label = "overlay-scrim-alpha",
+            )
+            if (showScrim || scrimAlpha > 0.005f) {
+                val scrimColor = MaterialTheme.colorScheme.scrim
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.scrim.copy(alpha = scrimAlpha))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = {
-                                when {
-                                    state.menuPopupVisible -> onCloseMenuPopup()
-                                    state.reloadPopupVisible -> onDismissReloadPopup()
-                                    else -> onCollapseOmnibox()
-                                }
+                        .background(scrimColor.copy(alpha = scrimAlpha))
+                        .then(
+                            if (showScrim) {
+                                Modifier.clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {
+                                        when {
+                                            state.menuPopupVisible -> onCloseMenuPopup()
+                                            state.reloadPopupVisible -> onDismissReloadPopup()
+                                            else -> onCollapseOmnibox()
+                                        }
+                                    },
+                                )
+                            } else {
+                                Modifier
                             },
                         ),
                 )
@@ -452,7 +469,6 @@ fun ReadingScreen(
                     onFindInPage = onOpenFindInPage,
                     onSharePage = onSharePage,
                     onCopyLink = onCopyLink,
-                    onAddToHomeScreen = onAddToHomeScreen,
                     onSettings = onOpenSettings,
                     onOpenCustomizer = onOpenChromeCustomizer,
                     onToggleBookmark = onToggleBookmark,
@@ -603,12 +619,15 @@ fun ReadingScreen(
             if (state.chromeCustomizerVisible) {
                 ChromeCustomizerOverlay(
                     chromeLayout = state.settings.chromeLayout,
+                    quickMenuGridLayout = state.settings.quickMenuGridLayout,
+                    quickMenuListLayout = state.settings.quickMenuListLayout,
                     chromeTheme = state.settings.chromeTheme,
                     appTheme = state.settings.appTheme,
                     compactChromeWidth = state.settings.compactChromeWidth,
                     swipeUpForMenu = state.settings.swipeUpForMenu,
                     tabCount = state.tabs.size,
                     onLayoutChange = onChromeLayoutChange,
+                    onQuickMenuLayoutsChange = onQuickMenuLayoutsChange,
                     onCompactWidthChange = onCompactChromeWidthChange,
                     onReset = onResetChromeLayout,
                     onDismiss = onCloseChromeCustomizer,

@@ -28,17 +28,23 @@ fun extractFaviconHost(url: String): String? {
     }
     val authority = trimmed.substringAfter("://")
         .substringBefore('/')
+        .substringBefore('\\')
         .substringBefore('?')
         .substringBefore('#')
         .substringAfterLast('@')
     val host = if (authority.startsWith("[")) {
-        authority.substringBefore(']') + "]"
+        val close = authority.indexOf(']')
+        if (close < 0) return null
+        if (close + 1 < authority.length && authority[close + 1] != ':') return null
+        authority.substring(0, close + 1)
     } else {
         authority.substringBefore(':')
-    }.removePrefix("www.")
-        .trim()
+    }.trim()
         .lowercase()
-    return if (host.isBlank() || host.contains(' ') || !host.contains('.') || host.contains("..")) null else host
+        .removePrefix("www.")
+    if (host.isBlank() || !host.contains('.') || host.contains("..")) return null
+    if (host.any { it <= ' ' || it.isWhitespace() || it == '\\' }) return null
+    return host
 }
 
 /**
@@ -168,11 +174,11 @@ class FaviconStore(
             val tempFile = File(diskCacheDir, "$host.${java.util.UUID.randomUUID()}.tmp")
             runCatching {
                 diskCacheDir.mkdirs()
-                FileOutputStream(tempFile).use { out ->
+                val compressed = FileOutputStream(tempFile).use { out ->
                     bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
                 }
                 val destFile = File(diskCacheDir, "$host.png")
-                if (!tempFile.renameTo(destFile)) {
+                if (!compressed || !tempFile.renameTo(destFile)) {
                     tempFile.delete()
                 }
             }.onFailure {
@@ -203,21 +209,127 @@ class FaviconStore(
             16 -> {
                 val b0 = b[0].toInt() and 0xFF
                 val b1 = b[1].toInt() and 0xFF
+                val isIpv4Compat = (0..11).all { b[it] == 0.toByte() }
+                val isIpv4Translated = (0..7).all { b[it] == 0.toByte() } &&
+                    b[8] == 0xFF.toByte() && b[9] == 0xFF.toByte() &&
+                    b[10] == 0.toByte() && b[11] == 0.toByte()
+                if (isIpv4Compat || isIpv4Translated) {
+                    return isSafePublicAddress(InetAddress.getByAddress(b.copyOfRange(12, 16)))
+                }
                 val isUla = (b0 and 0xFE) == 0xFC // fc00::/7
                 val is6to4 = b0 == 0x20 && b1 == 0x02 // 2002::/16
+                val isTeredo = b0 == 0x20 && b1 == 0x01 &&
+                    (b[2].toInt() and 0xFF) == 0x00 && (b[3].toInt() and 0xFF) == 0x00 // 2001:0000::/32
                 val isNat64 = b0 == 0x00 && b1 == 0x64 &&
-                    (b[2].toInt() and 0xFF) == 0xFF && (b[3].toInt() and 0xFF) == 0x9B // 64:ff9b::/96
-                !isUla && !is6to4 && !isNat64
+                    (b[2].toInt() and 0xFF) == 0xFF && (b[3].toInt() and 0xFF) == 0x9B // 64:ff9b::/96 (covers 64:ff9b:1::/48)
+                !isUla && !is6to4 && !isTeredo && !isNat64
             }
             else -> false
         }
     }
 
-    private fun isSafePublicHost(host: String): Boolean {
+    private fun resolveSafePublicAddress(host: String): InetAddress? {
         return runCatching {
             val addresses = InetAddress.getAllByName(host)
-            addresses.isNotEmpty() && addresses.all(::isSafePublicAddress)
-        }.getOrDefault(false)
+            if (addresses.isEmpty() || !addresses.all(::isSafePublicAddress)) null else addresses.first()
+        }.getOrNull()
+    }
+
+    /**
+     * Pins TLS connection to the already-validated IP to prevent DNS rebinding (TOCTOU)
+     * while preserving TLS SNI and Host verification.
+     */
+    private fun createPinnedSslSocketFactory(
+        sniHost: String,
+        pinnedAddress: InetAddress,
+    ): javax.net.ssl.SSLSocketFactory {
+        val delegate = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+        val cleanSniHost = sniHost.removePrefix("[").removeSuffix("]").trimEnd('.')
+        val isIpLiteral = sniHost.startsWith("[") || cleanSniHost.contains(':') ||
+            cleanSniHost.all { it in '0'..'9' || it == '.' }
+        val isValidSniName = !isIpLiteral && cleanSniHost.isNotEmpty() &&
+            cleanSniHost.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '.' }
+        fun applySni(socket: java.net.Socket): java.net.Socket {
+            if (isValidSniName && socket is javax.net.ssl.SSLSocket) {
+                try {
+                    val params = socket.sslParameters
+                    params.serverNames = listOf(javax.net.ssl.SNIHostName(cleanSniHost))
+                    socket.sslParameters = params
+                } catch (_: IllegalArgumentException) {
+                    // Leave default TLS params if host fails strict RFC 6066 SNI syntax.
+                }
+            }
+            return socket
+        }
+        return object : javax.net.ssl.SSLSocketFactory() {
+            override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+            override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+            override fun createSocket(s: java.net.Socket?, host: String?, port: Int, autoClose: Boolean): java.net.Socket {
+                val remoteAddr = s?.inetAddress
+                if (s == null || remoteAddr == null || !isSafePublicAddress(remoteAddr)) {
+                    throw java.io.IOException("Blocked unsafe socket address")
+                }
+                val wrapped = delegate.createSocket(s, cleanSniHost.ifEmpty { sniHost }, port, autoClose)
+                return try {
+                    applySni(wrapped)
+                } catch (e: Exception) {
+                    runCatching { wrapped.close() }
+                    throw e
+                }
+            }
+
+            override fun createSocket(host: String?, port: Int): java.net.Socket {
+                val raw = java.net.Socket()
+                var wrapped: java.net.Socket? = null
+                try {
+                    raw.connect(java.net.InetSocketAddress(pinnedAddress, port), 3000)
+                    wrapped = delegate.createSocket(raw, cleanSniHost.ifEmpty { sniHost }, port, true)
+                    return applySni(wrapped)
+                } catch (e: Exception) {
+                    runCatching { wrapped?.close() }
+                    runCatching { raw.close() }
+                    throw e
+                }
+            }
+
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): java.net.Socket {
+                val raw = java.net.Socket()
+                var wrapped: java.net.Socket? = null
+                try {
+                    if (localHost != null) raw.bind(java.net.InetSocketAddress(localHost, localPort))
+                    raw.connect(java.net.InetSocketAddress(pinnedAddress, port), 3000)
+                    wrapped = delegate.createSocket(raw, cleanSniHost.ifEmpty { sniHost }, port, true)
+                    return applySni(wrapped)
+                } catch (e: Exception) {
+                    runCatching { wrapped?.close() }
+                    runCatching { raw.close() }
+                    throw e
+                }
+            }
+
+            override fun createSocket(host: InetAddress?, port: Int): java.net.Socket {
+                if (host == null || !isSafePublicAddress(host)) throw java.io.IOException("Blocked unsafe host")
+                val wrapped = delegate.createSocket(host, port)
+                return try {
+                    applySni(wrapped)
+                } catch (e: Exception) {
+                    runCatching { wrapped.close() }
+                    throw e
+                }
+            }
+
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): java.net.Socket {
+                if (address == null || !isSafePublicAddress(address)) throw java.io.IOException("Blocked unsafe host")
+                val wrapped = delegate.createSocket(address, port, localAddress, localPort)
+                return try {
+                    applySni(wrapped)
+                } catch (e: Exception) {
+                    runCatching { wrapped.close() }
+                    throw e
+                }
+            }
+        }
     }
 
     private fun fetchFaviconBytes(host: String): ByteArray? {
@@ -230,12 +342,35 @@ class FaviconStore(
             try {
                 val url = URL(currentUrl)
                 if (!url.protocol.equals("https", ignoreCase = true)) return null
-                if (!isSafePublicHost(url.host)) return null
+                val rawHost = url.host
+                val unbracketed = rawHost.removePrefix("[").removeSuffix("]")
+                val asciiHost = if (rawHost.startsWith("[") || unbracketed.contains(':')) {
+                    rawHost
+                } else {
+                    val trimmedDot = unbracketed.trimEnd('.')
+                    runCatching { java.net.IDN.toASCII(trimmedDot) }.getOrNull() ?: return null
+                }
+                val verifyHost = asciiHost.removePrefix("[").removeSuffix("]")
+                val pinnedAddr = resolveSafePublicAddress(verifyHost) ?: return null
+                val ipLiteral = pinnedAddr.hostAddress?.substringBefore('%') ?: return null
+                val connectHost = if (ipLiteral.contains(':')) "[$ipLiteral]" else ipLiteral
+                val port = if (url.port != -1) url.port else 443
+                val file = url.file.ifEmpty { "/" }
+                val pinnedUrl = URL("https://$connectHost:$port$file")
+                val hostHeader = if (port == 443) asciiHost else "$asciiHost:$port"
 
-                conn = url.openConnection() as HttpURLConnection
+                conn = pinnedUrl.openConnection() as HttpURLConnection
+                if (conn is javax.net.ssl.HttpsURLConnection) {
+                    val defaultVerifier = javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier()
+                    conn.sslSocketFactory = createPinnedSslSocketFactory(asciiHost, pinnedAddr)
+                    conn.hostnameVerifier = javax.net.ssl.HostnameVerifier { _, session ->
+                        defaultVerifier.verify(verifyHost, session)
+                    }
+                }
                 conn.instanceFollowRedirects = false
                 conn.connectTimeout = 3000
                 conn.readTimeout = 3000
+                conn.setRequestProperty("Host", hostHeader)
                 conn.setRequestProperty("Accept", "image/png,image/x-icon,image/*,*/*;q=0.8")
 
                 val code = conn.responseCode

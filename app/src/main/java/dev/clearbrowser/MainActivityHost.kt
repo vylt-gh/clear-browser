@@ -251,10 +251,10 @@ class MainActivityHost(private val activity: ComponentActivity) : BrowserHost {
                 ?.let { spec.addRequestHeader("User-Agent", it) }
 
             val downloadId = manager.enqueue(spec)
+            (activity.application as? ClearBrowserApp)?.downloads?.onDownloadEnqueued(downloadId, filename)
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                 Toast.makeText(activity, activity.getString(R.string.download_started, filename), Toast.LENGTH_SHORT).show()
-                (activity as? MainActivity)?.downloads?.onDownloadEnqueued(downloadId, filename)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                 ) {

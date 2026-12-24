@@ -188,6 +188,7 @@ fun LibrarySheet(
                         "$downloadingLabel $downloaded"
                     }
                 }
+                DownloadManager.STATUS_PENDING -> downloadingLabel
                 DownloadManager.STATUS_PAUSED -> downloadPausedLabel
                 DownloadManager.STATUS_FAILED -> {
                     if (time.isBlank()) downloadFailedLabel else "$downloadFailedLabel · $time"
@@ -219,47 +220,62 @@ fun LibrarySheet(
                 .navigationBarsPadding()
                 .padding(bottom = 8.dp),
         ) {
-            Row(
+            SingleChoiceSegmentedButtonRow(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 16.dp, end = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .padding(horizontal = 16.dp),
             ) {
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.weight(1f)) {
-                    LibraryTab.entries.forEachIndexed { index, value ->
-                        SegmentedButton(
-                            selected = tab == value,
-                            onClick = { onSelectTab(value) },
-                            shape = SegmentedButtonDefaults.itemShape(
-                                index = index,
-                                count = LibraryTab.entries.size,
-                            ),
-                            icon = {},
-                            label = { Text(stringResource(value.labelRes())) },
-                        )
+                LibraryTab.entries.forEachIndexed { index, value ->
+                    SegmentedButton(
+                        selected = tab == value,
+                        onClick = { onSelectTab(value) },
+                        shape = SegmentedButtonDefaults.itemShape(
+                            index = index,
+                            count = LibraryTab.entries.size,
+                        ),
+                        icon = {},
+                        label = {
+                            Text(
+                                text = stringResource(value.labelRes()),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                    )
+                }
+            }
+            if ((tab == LibraryTab.HISTORY && history.isNotEmpty()) || tab == LibraryTab.BOOKMARKS) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (tab == LibraryTab.HISTORY && history.isNotEmpty()) {
+                        TextButton(onClick = { confirmClear = true }) {
+                            Text(stringResource(R.string.library_clear))
+                        }
+                    }
+                    if (tab == LibraryTab.BOOKMARKS) {
+                        IconButton(onClick = onImportBookmarks) {
+                            Icon(
+                                imageVector = Icons.Rounded.FileDownload,
+                                contentDescription = stringResource(R.string.library_import_bookmarks),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        IconButton(onClick = onExportBookmarks) {
+                            Icon(
+                                imageVector = Icons.Rounded.FileUpload,
+                                contentDescription = stringResource(R.string.library_export_bookmarks),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
-                if (tab == LibraryTab.HISTORY && history.isNotEmpty()) {
-                    TextButton(onClick = { confirmClear = true }) {
-                        Text(stringResource(R.string.library_clear))
-                    }
-                }
-                if (tab == LibraryTab.BOOKMARKS) {
-                    IconButton(onClick = onImportBookmarks) {
-                        Icon(
-                            imageVector = Icons.Rounded.FileDownload,
-                            contentDescription = stringResource(R.string.library_import_bookmarks),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    IconButton(onClick = onExportBookmarks) {
-                        Icon(
-                            imageVector = Icons.Rounded.FileUpload,
-                            contentDescription = stringResource(R.string.library_export_bookmarks),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+            } else {
+                Spacer(modifier = Modifier.height(8.dp))
             }
 
             when (tab) {

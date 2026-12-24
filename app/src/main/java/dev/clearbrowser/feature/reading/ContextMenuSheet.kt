@@ -177,7 +177,13 @@ fun ContextMenuSheet(
                         onCopyLink(safeSrc)
                     },
                 )
-            } else if (rawSrc != null && rawLink == null) {
+            } else if (rawSrc != null) {
+                if (rawLink != null) {
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
+                }
                 ContextMenuItem(
                     icon = Icons.Rounded.ContentCopy,
                     label = stringResource(R.string.context_menu_copy_image_link),

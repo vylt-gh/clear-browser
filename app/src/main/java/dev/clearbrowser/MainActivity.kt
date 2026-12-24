@@ -5,14 +5,10 @@ import android.app.role.RoleManager
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Paint
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -32,9 +28,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
-import androidx.core.content.pm.ShortcutInfoCompat
-import androidx.core.content.pm.ShortcutManagerCompat
-import androidx.core.graphics.drawable.IconCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import androidx.core.view.WindowCompat
@@ -88,28 +81,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val downloadCancelReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == dev.clearbrowser.core.data.DownloadNotificationManager.ACTION_CANCEL_DOWNLOAD) {
-                val id = intent.getLongExtra(dev.clearbrowser.core.data.DownloadNotificationManager.EXTRA_DOWNLOAD_ID, -1L)
-                if (id != -1L) {
-                    val appContext = (context ?: this@MainActivity).applicationContext
-                    val pending = goAsync()
-                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                        try {
-                            runCatching { downloads.remove(id) }
-                            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                                Toast.makeText(appContext, R.string.download_cancelled, Toast.LENGTH_SHORT).show()
-                            }
-                        } finally {
-                            pending.finish()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     private fun openDownload(item: dev.clearbrowser.core.data.DownloadItem) {
         if (item.status != DownloadManager.STATUS_SUCCESSFUL) {
             Toast.makeText(this, R.string.download_cannot_open, Toast.LENGTH_SHORT).show()
@@ -158,58 +129,6 @@ class MainActivity : ComponentActivity() {
         Toast.makeText(this, R.string.toast_link_copied, Toast.LENGTH_SHORT).show()
     }
 
-    private fun addToHomeScreen(url: String, title: String) {
-        if (!dev.clearbrowser.core.data.isExternalIntentUrlAllowed(url)) return
-        if (!ShortcutManagerCompat.isRequestPinShortcutSupported(this)) {
-            Toast.makeText(this, R.string.toast_shortcut_not_supported, Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val shortcutIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-            setPackage(packageName)
-            component = ComponentName(this@MainActivity, MainActivity::class.java)
-        }
-
-        val faviconKey = dev.clearbrowser.core.data.extractFaviconHost(url)
-        val cachedFavicon = faviconKey?.let { faviconStore.getFromMemory(it) }
-
-        val iconCompat = if (cachedFavicon != null && !cachedFavicon.isRecycled) {
-            val size = 192
-            val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(output)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xFF242426.toInt()
-            }
-            canvas.drawRoundRect(0f, 0f, size.toFloat(), size.toFloat(), 36f, 36f, paint)
-            val targetFaviconSize = 112
-            val scaledFavicon = Bitmap.createScaledBitmap(cachedFavicon, targetFaviconSize, targetFaviconSize, true)
-            val offset = (size - targetFaviconSize) / 2f
-            canvas.drawBitmap(scaledFavicon, offset, offset, null)
-            if (scaledFavicon !== cachedFavicon) {
-                scaledFavicon.recycle()
-            }
-            IconCompat.createWithBitmap(output)
-        } else {
-            IconCompat.createWithResource(this, R.mipmap.ic_launcher)
-        }
-
-        val shortcutId = "shortcut_" + java.security.MessageDigest.getInstance("SHA-256")
-            .digest(url.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-            .take(24)
-        val label = title.ifBlank { faviconKey ?: url }.take(25)
-        val pinShortcutInfo = ShortcutInfoCompat.Builder(this, shortcutId)
-            .setShortLabel(label)
-            .setLongLabel(title.ifBlank { faviconKey ?: url })
-            .setIcon(iconCompat)
-            .setIntent(shortcutIntent)
-            .build()
-
-        if (ShortcutManagerCompat.requestPinShortcut(this, pinShortcutInfo, null)) {
-            Toast.makeText(this, R.string.toast_adding_to_homescreen, Toast.LENGTH_SHORT).show()
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         // The fast restore path. If the system killed us and kept this Bundle,
         // hand it straight to the ViewModel so the WebView can restore its
@@ -234,12 +153,6 @@ class MainActivity : ComponentActivity() {
             downloadCompleteReceiver,
             IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
             ContextCompat.RECEIVER_EXPORTED,
-        )
-        ContextCompat.registerReceiver(
-            this,
-            downloadCancelReceiver,
-            IntentFilter(dev.clearbrowser.core.data.DownloadNotificationManager.ACTION_CANCEL_DOWNLOAD),
-            ContextCompat.RECEIVER_NOT_EXPORTED,
         )
 
         super.onCreate(savedInstanceState)
@@ -289,7 +202,6 @@ class MainActivity : ComponentActivity() {
      */
     override fun onDestroy() {
         runCatching { unregisterReceiver(downloadCompleteReceiver) }
-        runCatching { unregisterReceiver(downloadCancelReceiver) }
         vm?.onHostDestroyed(finishing = !isChangingConfigurations)
         vm = null
         super.onDestroy()
@@ -317,7 +229,10 @@ class MainActivity : ComponentActivity() {
         } else {
             null
         }
-        if (viewModel == null) return
+        if (viewModel == null) {
+            pendingInitialIntent = intent
+            return
+        }
 
         when {
             action == dev.clearbrowser.core.data.DownloadNotificationManager.ACTION_OPEN_DOWNLOAD -> {
@@ -665,6 +580,30 @@ class MainActivity : ComponentActivity() {
             viewModel.setSavedWebViewState(it)
             pendingRestoredState = null
         }
+        // Record ordinary cold-start URLs before ReadingScreen/AndroidView attaches the engine
+        // so the very first load is the requested URL rather than a detour through the saved tab.
+        pendingInitialIntent?.let { initial ->
+            val isDebugCmd = BuildConfig.DEBUG && (
+                initial.hasExtra("command") ||
+                    initial.hasExtra("action") ||
+                    initial.action?.startsWith("dev.clearbrowser.ACTION_") == true
+                )
+            val isOpenDownload = initial.action == dev.clearbrowser.core.data.DownloadNotificationManager.ACTION_OPEN_DOWNLOAD
+            if (!isDebugCmd && !isOpenDownload) {
+                val startUrl = initial.dataString
+                val extraUrl = initial.getStringExtra("url")
+                when {
+                    dev.clearbrowser.core.data.isExternalIntentUrlAllowed(startUrl) -> {
+                        viewModel.setStartUrl(startUrl!!)
+                        pendingInitialIntent = null
+                    }
+                    startUrl == null && initial.hasExtra("url") && dev.clearbrowser.core.data.isExternalIntentUrlAllowed(extraUrl) -> {
+                        viewModel.setStartUrl(extraUrl!!)
+                        pendingInitialIntent = null
+                    }
+                }
+            }
+        }
 
         val state by viewModel.state.collectAsStateWithLifecycle()
         val historyEntries by viewModel.history.collectAsStateWithLifecycle()
@@ -682,7 +621,8 @@ class MainActivity : ComponentActivity() {
                     val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         runCatching {
                             val bytes = viewModel.exportBookmarksHtml().toByteArray(Charsets.UTF_8)
-                            contentResolver.openOutputStream(uri)?.use { os -> os.write(bytes) }
+                            val os = contentResolver.openOutputStream(uri, "wt") ?: error("Unable to open output stream")
+                            os.use { it.write(bytes) }
                         }
                     }
                     if (result.isSuccess) {
@@ -702,19 +642,20 @@ class MainActivity : ComponentActivity() {
                     val maxBytes = 10 * 1024 * 1024 // 10 MB safety cap against OOM
                     val readResult = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         runCatching {
-                            contentResolver.openInputStream(uri)?.use { input ->
+                            val input = contentResolver.openInputStream(uri) ?: error("Unable to open input stream")
+                            input.use {
                                 val buf = ByteArray(8192)
                                 val out = java.io.ByteArrayOutputStream()
                                 var total = 0
                                 while (true) {
-                                    val n = input.read(buf)
+                                    val n = it.read(buf)
                                     if (n == -1) break
                                     total += n
                                     if (total > maxBytes) error("Bookmark file exceeds 10 MB limit")
                                     out.write(buf, 0, n)
                                 }
                                 String(out.toByteArray(), Charsets.UTF_8)
-                            }.orEmpty()
+                            }
                         }
                     }
                     val content = readResult.getOrNull()
@@ -762,10 +703,25 @@ class MainActivity : ComponentActivity() {
             pendingInitialIntent = null
             if (initial != null) {
                 val startUrl = initial.dataString
-                if (dev.clearbrowser.core.data.isExternalIntentUrlAllowed(startUrl)) {
-                    viewModel.setStartUrl(startUrl!!)
-                } else if (startUrl.isNullOrBlank()) {
-                    handleIntent(initial)
+                val extraUrl = initial.getStringExtra("url")
+                val isDebugCmd = BuildConfig.DEBUG && (
+                    initial.hasExtra("command") ||
+                        initial.hasExtra("action") ||
+                        initial.action?.startsWith("dev.clearbrowser.ACTION_") == true
+                    )
+                when {
+                    isDebugCmd || initial.action == dev.clearbrowser.core.data.DownloadNotificationManager.ACTION_OPEN_DOWNLOAD -> {
+                        handleIntent(initial)
+                    }
+                    dev.clearbrowser.core.data.isExternalIntentUrlAllowed(startUrl) -> {
+                        viewModel.setStartUrl(startUrl!!)
+                    }
+                    startUrl == null && initial.hasExtra("url") && dev.clearbrowser.core.data.isExternalIntentUrlAllowed(extraUrl) -> {
+                        viewModel.setStartUrl(extraUrl!!)
+                    }
+                    startUrl.isNullOrBlank() -> {
+                        handleIntent(initial)
+                    }
                 }
             }
         }
@@ -817,16 +773,15 @@ class MainActivity : ComponentActivity() {
                 !state.settings.onboardingCompleted -> finish()
                 // Fullscreen video / element is highest priority to exit on back press.
                 state.isFullscreen -> viewModel.exitFullScreen()
-                // Find in page is dismissed before sheet/history navigation.
-                state.findInPageVisible -> viewModel.closeFindInPage()
-                // Context menu
+                // Context menu & bar popups sit above Find in page.
                 state.contextMenu != null -> viewModel.closeContextMenu()
-                // Popup menu from button
                 state.menuPopupVisible -> viewModel.closeMenuPopup()
                 // The reload menu is a popup too, and it is dismissed the same
                 // way: the back gesture means "close this", never "leave the
                 // page".
                 state.reloadPopupVisible -> viewModel.closeReloadPopup()
+                // Find in page is dismissed before sheet/history navigation.
+                state.findInPageVisible -> viewModel.closeFindInPage()
                 // Dedicated sheets
                 state.extensionPopup != null -> viewModel.closeExtensionPopup()
                 state.chromeCustomizerVisible -> viewModel.closeChromeCustomizer()
@@ -902,6 +857,7 @@ class MainActivity : ComponentActivity() {
             onOpenChromeCustomizer = viewModel::openChromeCustomizer,
             onCloseChromeCustomizer = viewModel::closeChromeCustomizer,
             onChromeLayoutChange = settings::setChromeLayout,
+            onQuickMenuLayoutsChange = settings::setQuickMenuLayouts,
             onResetChromeLayout = settings::resetChromeLayout,
             onSharePage = {
                 val s = viewModel.state.value
@@ -910,10 +866,6 @@ class MainActivity : ComponentActivity() {
             onCopyLink = {
                 val s = viewModel.state.value
                 copyLink(s.url)
-            },
-            onAddToHomeScreen = {
-                val s = viewModel.state.value
-                addToHomeScreen(s.url, s.title)
             },
             onShareUrl = ::sharePage,
             onCopyUrl = ::copyLink,

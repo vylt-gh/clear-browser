@@ -12,6 +12,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,6 +21,7 @@ import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -41,7 +43,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.AddToHomeScreen
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
@@ -61,6 +62,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -207,7 +209,6 @@ fun ChromeSurface(
     onFindInPage: () -> Unit = {},
     onSharePage: () -> Unit = {},
     onCopyLink: () -> Unit = {},
-    onAddToHomeScreen: () -> Unit = {},
     onSettings: () -> Unit = {},
     onOpenCustomizer: () -> Unit = {},
     onToggleBookmark: () -> Unit = {},
@@ -404,51 +405,44 @@ fun ChromeSurface(
         val overlayOpen = menuOpen || reloadOpen
         val overlayExpandState = animateFloatAsState(
             targetValue = if (overlayOpen) 1f else 0f,
-            animationSpec = if (overlayOpen) {
-                spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 420f)
-            } else {
-                spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 480f)
-            },
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = if (overlayOpen) 460f else 520f,
+                visibilityThreshold = 0.008f,
+            ),
             label = "chrome-overlay-expand",
         )
         // Keep the stationary full-height region backdrop active for the entire open AND close
         // transition so the background never stretches, scales, or pops between samplers.
+        // Drop immediately once the bar itself collapses below halfway (e.g. "Hide bar" inside menu)
+        // so tall menu rows are never dragged sideways into the handle.
         val overlaySurfaceActive by remember(overlayOpen) {
-            derivedStateOf { overlayOpen || overlayExpandState.value > 0.005f }
+            derivedStateOf { overlayOpen || (overlayExpandState.value > 0.01f && progress > 0.5f) }
         }
         // Remember last visible overlay so exit shrink animation keeps rendering smoothly.
         var lastOverlayKind by remember { mutableStateOf(0) } // 1 = menu, 2 = reload
         if (menuOpen) lastOverlayKind = 1 else if (reloadOpen) lastOverlayKind = 2
 
-        val overlayTargetWidth: Dp = when {
-            menuOpen -> minOf(available, 340.dp)
-            reloadOpen -> minOf(available, 264.dp)
-            else -> animatedSummonedWidth
+        // Drive width, height, corner radius, and content alpha from the SAME unified progress
+        // so open/close never drift out of sync or slice text against narrowing side edges.
+        val pOverlay = overlayExpandState.value.coerceIn(0f, 1f)
+        val overlayWidthDp = if (lastOverlayKind == 2) {
+            minOf(available, 240.dp)
+        } else {
+            minOf(available, 280.dp)
         }
-        val effectiveSummonedWidth by animateDpAsState(
-            targetValue = overlayTargetWidth,
-            // Open wide fast ahead of the vertical reveal so the capsule edges never slice off
-            // row icons or text like "Add to Home screen" on narrow compact bars.
-            animationSpec = if (overlayOpen) {
-                spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 1400f)
-            } else {
-                spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 460f)
-            },
-            label = "chrome-overlay-width",
-        )
+        // Drive width, height, corner radius, shadow, and content uniformly from the exact
+        // same spring progress so the glass expands and contracts proportionally in both axes.
+        val overlayWidthT = pOverlay
+        val effectiveSummonedWidth = lerpDp(animatedSummonedWidth, overlayWidthDp, overlayWidthT)
         val effectiveSummonedOffset = ((available - effectiveSummonedWidth) / 2f).coerceAtLeast(0.dp)
 
         val currentWidth = lerpDp(collapsedWidth, effectiveSummonedWidth, progress)
         val currentOffset = lerpDp(collapsedOffset, effectiveSummonedOffset, progress)
         val currentHeight = lerpDp(collapsedHeight, HANDLE_SIZE, progress)
         val safariDropY = if (isSafariMinimized) lerpDp(4.dp, 0.dp, progress) else 0.dp
-        val targetCornerRadius = if (overlayOpen) 26.dp else (currentHeight / 2f)
-        val currentCornerRadius by animateDpAsState(
-            targetValue = targetCornerRadius,
-            animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 420f),
-            label = "chrome-corner-radius",
-        )
-        val barShape = RoundedCornerShape(currentCornerRadius)
+        val currentCornerRadius = lerpDp(currentHeight / 2f, 26.dp, pOverlay)
+        val barShape = remember(currentCornerRadius) { RoundedCornerShape(currentCornerRadius) }
 
         val needsBackdrop = chromeTheme == ChromeTheme.CLEAR ||
             chromeTheme == ChromeTheme.ACRYLIC ||
@@ -500,7 +494,7 @@ fun ChromeSurface(
         val overlayRegionHeightPx = with(density) {
             (if (lastOverlayKind == 2) 220.dp else menuMaxHeightDp).toPx()
         }
-        val overlayTargetWidthPx = with(density) { overlayTargetWidth.toPx() }
+        val overlayTargetWidthPx = with(density) { overlayWidthDp.toPx() }
         val lastRequestedOverlayRect = remember { android.graphics.RectF() }
         val overlaySurfaceActiveState by rememberUpdatedState(overlaySurfaceActive)
         val suggestionsVisibleState by rememberUpdatedState(suggestionsVisible)
@@ -618,7 +612,13 @@ fun ChromeSurface(
                             }
                         }
                         .shadow(
-                            elevation = if (overlaySurfaceActive) 18.dp else if (progress > 0.5f) 14.dp else 4.dp,
+                            elevation = if (overlaySurfaceActive) {
+                                lerpDp(14.dp, 18.dp, pOverlay)
+                            } else if (progress > 0.5f) {
+                                14.dp
+                            } else {
+                                4.dp
+                            },
                             shape = barShape,
                             spotColor = if (isDark) Color.Black.copy(alpha = 0.55f) else Color(0x30000000),
                             ambientColor = if (isDark) Color.Black.copy(alpha = 0.35f) else Color(0x15000000),
@@ -663,7 +663,13 @@ fun ChromeSurface(
                             }
                         }
                         .shadow(
-                            elevation = if (overlayOpen) 20.dp else if (progress > 0.5f) 16.dp else 8.dp,
+                            elevation = if (overlaySurfaceActive) {
+                                lerpDp(16.dp, 20.dp, pOverlay)
+                            } else if (progress > 0.5f) {
+                                16.dp
+                            } else {
+                                8.dp
+                            },
                             shape = barShape,
                             spotColor = if (isDark) Color.Black.copy(alpha = 0.62f) else Color.Black.copy(alpha = 0.22f),
                             ambientColor = if (isDark) Color.Black.copy(alpha = 0.36f) else Color.Black.copy(alpha = 0.10f),
@@ -681,7 +687,13 @@ fun ChromeSurface(
                             }
                         }
                         .shadow(
-                            elevation = if (overlaySurfaceActive) 12.dp else if (progress > 0.5f) 8.dp else 2.dp,
+                            elevation = if (overlaySurfaceActive) {
+                                lerpDp(8.dp, 12.dp, pOverlay)
+                            } else if (progress > 0.5f) {
+                                8.dp
+                            } else {
+                                2.dp
+                            },
                             shape = barShape,
                         )
                         .clip(barShape)
@@ -724,7 +736,13 @@ fun ChromeSurface(
                             }
                         }
                         .shadow(
-                            elevation = if (overlayOpen) 8.dp else if (progress > 0.5f) 3.dp else 1.dp,
+                            elevation = if (overlaySurfaceActive) {
+                                lerpDp(3.dp, 8.dp, pOverlay)
+                            } else if (progress > 0.5f) {
+                                3.dp
+                            } else {
+                                1.dp
+                            },
                             shape = barShape,
                         )
                         .clip(barShape)
@@ -736,13 +754,15 @@ fun ChromeSurface(
             val view = LocalView.current
             val swipeThresholdPx = with(density) { 26.dp.toPx() }
             val currentMenuOpen by rememberUpdatedState(menuOpen)
+            val currentMenuRequested by rememberUpdatedState(state.menuPopupVisible)
             val currentReloadOpen by rememberUpdatedState(reloadOpen)
+            val currentReloadRequested by rememberUpdatedState(state.reloadPopupVisible)
             val currentOnMenu by rememberUpdatedState(onMenu)
             val currentOnDismissMenu by rememberUpdatedState(onDismissMenuPopup)
             val currentOnDismissReload by rememberUpdatedState(onDismissReloadPopup)
 
-            val swipeMenuModifier = if (state.settings.swipeUpForMenu && progress > 0.5f && !expanded) {
-                Modifier.pointerInput(state.settings.swipeUpForMenu) {
+            val swipeMenuModifier = if (state.settings.swipeUpForMenu && !expanded && (progress > 0.5f || isSafariMinimized)) {
+                Modifier.pointerInput(state.settings.swipeUpForMenu, isSafariMinimized) {
                     var totalDragY = 0f
                     var triggered = false
                     detectVerticalDragGestures(
@@ -753,14 +773,14 @@ fun ChromeSurface(
                         onVerticalDrag = { _, dragAmount ->
                             if (triggered) return@detectVerticalDragGestures
                             totalDragY += dragAmount
-                            if (totalDragY < -swipeThresholdPx && !currentMenuOpen && !currentReloadOpen) {
+                            if (totalDragY < -swipeThresholdPx && !currentMenuRequested && !currentReloadRequested) {
                                 triggered = true
                                 view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                                 currentOnMenu()
-                            } else if (totalDragY > swipeThresholdPx && (currentMenuOpen || currentReloadOpen)) {
+                            } else if (totalDragY > swipeThresholdPx && (currentMenuOpen || currentReloadOpen || currentMenuRequested || currentReloadRequested)) {
                                 triggered = true
                                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                if (currentMenuOpen) currentOnDismissMenu() else currentOnDismissReload()
+                                if (currentMenuOpen || currentMenuRequested) currentOnDismissMenu() else currentOnDismissReload()
                             }
                         },
                     )
@@ -779,10 +799,8 @@ fun ChromeSurface(
                         boundsLeftState.floatValue = origin.x
                         boundsTopState.floatValue = origin.y
                         val bottomChanged = kotlin.math.abs(window.bottom - barBottomState.floatValue) > 1.5f
-                        if (bottomChanged) {
-                            barBottomState.floatValue = window.bottom
-                        }
-                        if (progress > 0.5f && !expanded) {
+                        barBottomState.floatValue = window.bottom
+                        if ((progress > 0.5f || isSafariMinimized) && !expanded) {
                             containerCenterXState.floatValue = (window.left + window.right) * 0.5f
                         }
                         if (window.left != lastDispatchedBounds.left ||
@@ -815,39 +833,31 @@ fun ChromeSurface(
                     },
             ) {
                 if (chromeTheme == ChromeTheme.LIQUID_GLASS) {
-                    if (overlaySurfaceActive) {
-                        LiquidGlassRegionBackdropLayer(
-                            shaderState = liquidShaderState,
-                            sampleState = suggestionsBackdropState,
-                            cardBoundsInWindow = bounds,
-                            isDark = isDark,
-                            cornerRadius = currentCornerRadius,
-                            blurAmount = state.settings.liquidGlassBlur,
-                            extraBlur = 0.78f,
-                            boundsLeftState = boundsLeftState,
-                            boundsTopState = boundsTopState,
-                            anchorBottomState = barBottomState,
-                            anchorCenterXState = containerCenterXState,
-                            modifier = Modifier.matchParentSize(),
-                        )
-                    } else {
-                        LiquidGlassBackdropLayer(
-                            shaderState = liquidShaderState,
-                            backdropState = blurState,
-                            boundsLeftState = boundsLeftState,
-                            boundsTopState = boundsTopState,
-                            isDark = isDark,
-                            cornerRadius = currentCornerRadius,
-                            blurAmount = state.settings.liquidGlassBlur,
-                            pressGlowState = liquidPressGlowState,
-                            modifier = Modifier.matchParentSize(),
-                        )
-                    }
+                    // Single continuously mounted GPU layer across bar, open, and close so
+                    // there is never a remount/anchor/blur pop at pOverlay == 0.01f.
+                    LiquidGlassRegionBackdropLayer(
+                        shaderState = liquidShaderState,
+                        sampleState = suggestionsBackdropState,
+                        cardBoundsInWindow = bounds,
+                        isDark = isDark,
+                        cornerRadius = currentCornerRadius,
+                        blurAmount = state.settings.liquidGlassBlur,
+                        extraBlur = 0.78f * pOverlay,
+                        boundsLeftState = boundsLeftState,
+                        boundsTopState = boundsTopState,
+                        anchorBottomState = barBottomState,
+                        anchorCenterXState = containerCenterXState,
+                        useAnchorState = rememberUpdatedState(overlaySurfaceActive),
+                        fallbackBackdropState = blurState,
+                        maxBlurSigmaDp = BAR_MAX_BLUR_SIGMA_DP + (CARD_MAX_BLUR_SIGMA_DP - BAR_MAX_BLUR_SIGMA_DP) * pOverlay,
+                        pressGlowState = liquidPressGlowState,
+                        modifier = Modifier.matchParentSize(),
+                    )
                 }
                 val overlayContentWidth = if (lastOverlayKind == 2) {
-                    minOf(available, 264.dp)
+                    minOf(available, 240.dp)
                 } else {
-                    minOf(available, 340.dp)
+                    minOf(available, 280.dp)
                 }
                 val overlayContentWidthPx = with(density) { overlayContentWidth.roundToPx() }
                 Column(
@@ -880,7 +890,9 @@ fun ChromeSurface(
                                     }
                                 }
                                 .graphicsLayer {
-                                    alpha = (overlayExpandState.value * 1.4f).coerceIn(0f, 1f)
+                                    // Experiment: keep menu content completely stationary at 1:1 scale
+                                    // and full opacity; only the outer glass window expands to reveal it.
+                                    alpha = ((progress - 0.5f) * 2f).coerceIn(0f, 1f)
                                 },
                         ) {
                             if (lastOverlayKind == 2) {
@@ -894,6 +906,8 @@ fun ChromeSurface(
                             } else {
                                 OrganicMenuContent(
                                     chromeLayout = sanitizedLayout,
+                                    quickMenuGridLayout = state.settings.quickMenuGridLayout,
+                                    quickMenuListLayout = state.settings.quickMenuListLayout,
                                     chromeTheme = chromeTheme,
                                     isDark = isDark,
                                     canGoBack = !state.isStartPage,
@@ -917,7 +931,6 @@ fun ChromeSurface(
                                     onFindInPage = onFindInPage,
                                     onShare = onSharePage,
                                     onCopyLink = onCopyLink,
-                                    onAddToHomeScreen = onAddToHomeScreen,
                                     onHideChrome = onToggleChrome,
                                     onOpenCustomizer = onOpenCustomizer,
                                     onSettings = onSettings,
@@ -971,7 +984,6 @@ fun ChromeSurface(
                         onFindInPage = onFindInPage,
                         onSharePage = onSharePage,
                         onCopyLink = onCopyLink,
-                        onAddToHomeScreen = onAddToHomeScreen,
                         onSettings = onSettings,
                         onOpenCustomizer = onOpenCustomizer,
                         onToggleBookmark = onToggleBookmark,
@@ -1089,7 +1101,6 @@ private fun CompactBar(
     onFindInPage: () -> Unit = {},
     onSharePage: () -> Unit = {},
     onCopyLink: () -> Unit = {},
-    onAddToHomeScreen: () -> Unit = {},
     onSettings: () -> Unit = {},
     onOpenCustomizer: () -> Unit = {},
     onToggleBookmark: () -> Unit = {},
@@ -1159,12 +1170,16 @@ private fun CompactBar(
                             if (addressPillBorder != null) {
                                 pillModifier = pillModifier.border(addressPillBorder, CircleShape)
                             }
+                            val addressInteractionSource = remember { MutableInteractionSource() }
+                            val addressIndication = if (chromeTheme == ChromeTheme.LIQUID_GLASS) null else LocalIndication.current
                             @OptIn(ExperimentalFoundationApi::class)
                             pillModifier = pillModifier
                                 .height(44.dp)
                                 // Tapping the address is the primary way into the
                                 // browser's own UI. Long pressing hides the chrome.
                                 .combinedClickable(
+                                    interactionSource = addressInteractionSource,
+                                    indication = addressIndication,
                                     onClick = onExpandOmnibox,
                                     onLongClick = {
                                         view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -1175,6 +1190,7 @@ private fun CompactBar(
 
                             Row(
                                 modifier = pillModifier,
+                                horizontalArrangement = if (layout.size == 1) Arrangement.Center else Arrangement.Start,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 val isLiquidGlass = chromeTheme == ChromeTheme.LIQUID_GLASS
@@ -1384,20 +1400,6 @@ private fun CompactBar(
                             }
                         }
 
-                        ChromeItem.ADD_TO_HOMESCREEN -> {
-                            IconButton(
-                                onClick = onAddToHomeScreen,
-                                enabled = canShare,
-                                modifier = Modifier.size(slotSize),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.AddToHomeScreen,
-                                    contentDescription = stringResource(R.string.menu_add_to_homescreen),
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                        }
-
                         ChromeItem.SHARE -> {
                             IconButton(
                                 onClick = onSharePage,
@@ -1434,6 +1436,19 @@ private fun CompactBar(
                                 Icon(
                                     imageVector = Icons.Rounded.ExpandMore,
                                     contentDescription = stringResource(R.string.menu_hide_chrome),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+
+                        ChromeItem.CUSTOMIZE -> {
+                            IconButton(
+                                onClick = onOpenCustomizer,
+                                modifier = Modifier.size(slotSize),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = stringResource(R.string.menu_customize_chrome),
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
@@ -1670,8 +1685,27 @@ private fun SuggestionsCard(
 ) {
     val cornerRadius = if (chromeTheme == ChromeTheme.LIQUID_GLASS) 26.dp else 24.dp
     val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
-    val hasRegionSample by remember(suggestionsBackdropState) {
-        derivedStateOf { suggestionsBackdropState.value != null }
+    // Keep the last non-null region sample across exit fadeOut so the card never flashes opaque.
+    // Never mutate Compose state inside derivedStateOf or capture stale `isExiting` by value.
+    val retainedSampleState = remember { mutableStateOf<dev.clearbrowser.core.engine.BackdropSample?>(null) }
+    val currentIsExiting by rememberUpdatedState(isExiting)
+    LaunchedEffect(suggestionsBackdropState, currentIsExiting) {
+        snapshotFlow { suggestionsBackdropState.value to currentIsExiting }
+            .collect { (live, exiting) ->
+                if (live != null) {
+                    retainedSampleState.value = live
+                } else if (!exiting) {
+                    retainedSampleState.value = null
+                }
+            }
+    }
+    val effectiveSampleState = remember(suggestionsBackdropState, retainedSampleState) {
+        derivedStateOf {
+            suggestionsBackdropState.value ?: if (currentIsExiting) retainedSampleState.value else null
+        }
+    }
+    val hasRegionSample by remember(effectiveSampleState) {
+        derivedStateOf { effectiveSampleState.value != null }
     }
     val hasBlurredBackdrop = (chromeTheme == ChromeTheme.CLEAR || chromeTheme == ChromeTheme.ACRYLIC) &&
         hasRegionSample
@@ -1718,7 +1752,7 @@ private fun SuggestionsCard(
                 )
                 .clip(shape)
                 .drawBehind {
-                    val sample = suggestionsBackdropState.value
+                    val sample = effectiveSampleState.value
                     if (sample != null && sample.srcRectInWindow.width() > 0f && sample.srcRectInWindow.height() > 0f) {
                         val src = sample.srcRectInWindow
                         drawImage(
@@ -1762,7 +1796,7 @@ private fun SuggestionsCard(
                 .shadow(elevation = 8.dp, shape = shape)
                 .clip(shape)
                 .drawBehind {
-                    val sample = suggestionsBackdropState.value
+                    val sample = effectiveSampleState.value
                     if (sample != null && sample.srcRectInWindow.width() > 0f && sample.srcRectInWindow.height() > 0f) {
                         val src = sample.srcRectInWindow
                         drawImage(
@@ -1795,7 +1829,7 @@ private fun SuggestionsCard(
         if (chromeTheme == ChromeTheme.LIQUID_GLASS) {
             LiquidGlassRegionBackdropLayer(
                 shaderState = liquidShaderState,
-                sampleState = suggestionsBackdropState,
+                sampleState = effectiveSampleState,
                 cardBoundsInWindow = cardBounds,
                 isDark = isDark,
                 cornerRadius = cornerRadius,
@@ -1828,6 +1862,7 @@ private fun SuggestionsCard(
                 }
                 SuggestionItem(
                     suggestion = suggestion,
+                    isGlass = chromeTheme == ChromeTheme.LIQUID_GLASS || chromeTheme == ChromeTheme.CLEAR,
                     onClick = { onSelect(suggestion) },
                     onInsert = { onInsert(suggestion.destination) },
                 )
@@ -1839,10 +1874,16 @@ private fun SuggestionsCard(
 @Composable
 private fun SuggestionItem(
     suggestion: SearchSuggestion,
+    isGlass: Boolean = false,
     onClick: () -> Unit,
     onInsert: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val secondaryTint = if (isGlass) {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.76f)
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -1856,9 +1897,9 @@ private fun SuggestionItem(
             is SearchSuggestion.History -> Icons.Rounded.History
         }
         val tint = when (suggestion) {
-            is SearchSuggestion.Query -> MaterialTheme.colorScheme.onSurfaceVariant
+            is SearchSuggestion.Query -> secondaryTint
             is SearchSuggestion.Bookmark -> MaterialTheme.colorScheme.primary
-            is SearchSuggestion.History -> MaterialTheme.colorScheme.onSurfaceVariant
+            is SearchSuggestion.History -> secondaryTint
         }
         Icon(
             imageVector = icon,
@@ -1883,7 +1924,7 @@ private fun SuggestionItem(
                 Text(
                     text = sub,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = secondaryTint,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1897,7 +1938,7 @@ private fun SuggestionItem(
             Icon(
                 imageVector = Icons.Rounded.NorthWest,
                 contentDescription = stringResource(R.string.chrome_insert_suggestion),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = secondaryTint,
                 modifier = Modifier.size(18.dp),
             )
         }

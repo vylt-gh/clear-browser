@@ -524,7 +524,12 @@ private fun SiteBadge(
                 .clip(RoundedCornerShape(6.dp)),
         )
     } else {
-        val initial = (label.firstOrNull() ?: '•').uppercaseChar().toString()
+        val initial = if (label.isNotEmpty()) {
+            val cp = label.codePointAt(0)
+            String(Character.toChars(Character.toUpperCase(cp)))
+        } else {
+            "•"
+        }
         Box(
             modifier = Modifier
                 .size(size)

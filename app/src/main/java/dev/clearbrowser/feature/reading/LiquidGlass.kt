@@ -69,124 +69,158 @@ internal object LiquidGlassRenderer {
         uniform float uPressGlow;
         uniform float uExtraBlur;
 
-        float sdRoundedBox(float2 p, float2 b, float r) {
-            float2 q = abs(p) - b + float2(r);
-            return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
-        }
-
         half4 main(float2 fragCoord) {
             float2 halfSize = uResolution * 0.5;
             float2 p = fragCoord - halfSize;
             float r = min(uCornerRadius, min(halfSize.x, halfSize.y));
 
-            float d = sdRoundedBox(p, halfSize, r);
+            // Exact analytical rounded-box SDF + unit normal (1 sqrt vs 5 finite-difference calls)
+            float2 q = abs(p) - halfSize + float2(r);
+            float2 qPos = max(q, float2(0.0));
+            float qLen = length(qPos);
+            float d = qLen + min(max(q.x, q.y), 0.0) - r;
             float distIn = max(-d, 0.0);
 
-            // Smooth analytical outward normal via central differences
-            float eps = max(0.75 * uDensity, 1.0);
-            float gx = sdRoundedBox(p + float2(eps, 0.0), halfSize, r) - sdRoundedBox(p - float2(eps, 0.0), halfSize, r);
-            float gy = sdRoundedBox(p + float2(0.0, eps), halfSize, r) - sdRoundedBox(p - float2(0.0, eps), halfSize, r);
-            float gLen = max(length(float2(gx, gy)), 0.0001);
-            float2 grad = float2(gx, gy) / gLen;
-
-            // Physical glass bevel profile (flat optical center + steep curved outer meniscus)
             float bevelWidth = min(14.5 * uDensity, min(halfSize.x, halfSize.y) * 0.78);
-            float t = clamp(distIn / max(bevelWidth, 1.0), 0.0, 1.0);
-            float bevel = pow(max(1.0 - t, 0.0001), 2.5);
+            bool inBevel = distIn < bevelWidth;
+            float bevel = 0.0;
+            float2 grad = float2(0.0);
+            if (inBevel) {
+                float2 s = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+                grad = (qLen > 0.0001)
+                    ? (qPos / qLen) * s
+                    : ((q.x > q.y) ? float2(s.x, 0.0) : float2(0.0, s.y));
+                float t = clamp(distIn / max(bevelWidth, 1.0), 0.0, 1.0);
+                bevel = pow(max(1.0 - t, 0.0001), 2.5);
+            }
 
             float3 glassRgb;
             float outAlpha = 1.0;
+            float vertGrad = clamp((p.y + halfSize.y) / max(uResolution.y, 1.0), 0.0, 1.0);
+            float3 noBackdropRgb = (uIsDark > 0.5)
+                ? mix(float3(0.155, 0.160, 0.185), float3(0.115, 0.120, 0.142), vertGrad)
+                : mix(float3(0.992, 0.994, 1.0), float3(0.962, 0.966, 0.980), vertGrad);
+            // High alpha on no-backdrop frames prevents the bar's own drop shadow from
+            // bleeding through and turning the center dusty/muddy before the page loads.
+            float noBackdropAlpha = (uIsDark > 0.5) ? 0.92 : 0.94;
 
             if (uHasBackdrop > 0.5) {
-                // Snell's-law inward lens refraction concentrated on the curved outer meniscus
-                float refractStrength = 16.5 * uDensity;
                 float2 normP = p / max(halfSize, float2(1.0));
                 float2 domeOffset = -normP * (0.45 * uDensity);
-                float2 baseOffset = -grad * (bevel * refractStrength) + domeOffset;
+                float2 baseOffset = inBevel
+                    ? (-grad * (bevel * 16.5 * uDensity) + domeOffset)
+                    : domeOffset;
 
                 // Single hardware-filtered tap in the interior (0 astigmatism, minimal GPU cost)
                 float2 uvG = clamp(fragCoord + baseOffset, float2(0.5), uResolution - float2(0.5));
-                float3 refracted = uBackdrop.eval(uvG).rgb;
+                half4 sampleG = uBackdrop.eval(uvG);
+                float sampleAlpha = clamp(float(sampleG.a), 0.0, 1.0);
 
-                // Subtle prismatic RGB chromatic dispersion strictly on the steep curved rim (2 extra taps)
-                float dispMask = smoothstep(0.05, 0.35, bevel);
-                if (dispMask > 0.001) {
-                    float disp = bevel * bevel * 2.1 * uDensity;
-                    float2 uvR = clamp(uvG - grad * disp, float2(0.5), uResolution - float2(0.5));
-                    float2 uvB = clamp(uvG + grad * disp, float2(0.5), uResolution - float2(0.5));
-                    float rShift = uBackdrop.eval(uvR).r;
-                    float bShift = uBackdrop.eval(uvB).b;
-                    refracted.r = mix(refracted.r, rShift, dispMask * 0.85);
-                    refracted.b = mix(refracted.b, bShift, dispMask * 0.85);
-                }
+                if (sampleAlpha > 0.01) {
+                    // Un-premultiply so bilinear edge pixels near SurfaceView clamps never fringe dark.
+                    float3 refracted = clamp(float3(sampleG.rgb) / max(sampleAlpha, 0.001), 0.0, 1.0);
 
-                // Apple Vibrancy: boost color saturation so refracted content stays luminous
-                float luma = dot(refracted, float3(0.2126, 0.7152, 0.0722));
-                float satBoost = mix(1.28, 1.38, uIsDark);
-                float3 vibrant = clamp(mix(float3(luma), refracted, satBoost), 0.0, 1.0);
+                    // Subtle prismatic RGB chromatic dispersion strictly on the steep curved rim (2 extra taps)
+                    if (inBevel) {
+                        float dispMask = smoothstep(0.05, 0.35, bevel);
+                        if (dispMask > 0.001) {
+                            float disp = bevel * bevel * 2.1 * uDensity;
+                            float2 uvR = clamp(uvG - grad * disp, float2(0.5), uResolution - float2(0.5));
+                            float2 uvB = clamp(uvG + grad * disp, float2(0.5), uResolution - float2(0.5));
+                            half4 sampleR = uBackdrop.eval(uvR);
+                            half4 sampleB = uBackdrop.eval(uvB);
+                            float aR = clamp(float(sampleR.a), 0.0, 1.0);
+                            float aB = clamp(float(sampleB.a), 0.0, 1.0);
+                            if (aR > 0.01) {
+                                float rShift = clamp(float(sampleR.r) / max(aR, 0.001), 0.0, 1.0);
+                                refracted.r = mix(refracted.r, rShift, dispMask * 0.85 * aR);
+                            }
+                            if (aB > 0.01) {
+                                float bShift = clamp(float(sampleB.b) / max(aB, 0.001), 0.0, 1.0);
+                                refracted.b = mix(refracted.b, bShift, dispMask * 0.85 * aB);
+                            }
+                        }
+                    }
 
-                // Internal caustic luminance bounce along the curved rim
-                float causticBoost = bevel * (0.10 + 0.08 * (1.0 - uIsDark));
-                vibrant = clamp(vibrant + vibrant * causticBoost, 0.0, 1.0);
+                    // Apple Vibrancy: boost color saturation so refracted content stays luminous
+                    float luma = dot(refracted, float3(0.2126, 0.7152, 0.0722));
+                    float satBoost = mix(1.28, 1.38, uIsDark);
+                    float3 vibrant = clamp(mix(float3(luma), refracted, satBoost), 0.0, 1.0);
 
-                // Adaptive crystal veil: protects icon/text legibility across dark & bright pages
-                float vertGrad = clamp((p.y + halfSize.y) / max(uResolution.y, 1.0), 0.0, 1.0);
-                float cardVeilBoost = uExtraBlur * 0.14;
-                if (uIsDark > 0.5) {
-                    float3 darkTint = mix(float3(0.075, 0.078, 0.095), float3(0.035, 0.038, 0.050), vertGrad);
-                    float veilAlpha = clamp(mix(0.32, 0.64, luma) + cardVeilBoost, 0.0, 0.80);
-                    glassRgb = mix(vibrant, darkTint, veilAlpha);
+                    // Internal caustic luminance bounce along the curved rim
+                    if (inBevel) {
+                        float causticBoost = bevel * (0.10 + 0.08 * (1.0 - uIsDark));
+                        vibrant = clamp(vibrant + vibrant * causticBoost, 0.0, 1.0);
+                    }
+
+                    // Adaptive crystal veil: slightly lifted for crisp text/icon legibility across extremes
+                    float cardVeilBoost = uExtraBlur * 0.14;
+                    float3 backedRgb;
+                    if (uIsDark > 0.5) {
+                        float3 darkTint = mix(float3(0.075, 0.078, 0.095), float3(0.035, 0.038, 0.050), vertGrad);
+                        float veilAlpha = clamp(mix(0.38, 0.72, luma) + cardVeilBoost, 0.0, 0.84);
+                        backedRgb = mix(vibrant, darkTint, veilAlpha);
+                    } else {
+                        float3 lightTint = mix(float3(0.988, 0.992, 1.0), float3(0.935, 0.945, 0.972), vertGrad);
+                        float veilAlpha = clamp(mix(0.58, 0.24, luma) + cardVeilBoost, 0.0, 0.78);
+                        backedRgb = mix(vibrant, lightTint, veilAlpha);
+                    }
+                    // Blend uncovered/partial-alpha regions smoothly into crystal glass instead of black.
+                    glassRgb = mix(noBackdropRgb, backedRgb, sampleAlpha);
+                    outAlpha = mix(noBackdropAlpha, 1.0, sampleAlpha);
                 } else {
-                    float3 lightTint = mix(float3(0.988, 0.992, 1.0), float3(0.935, 0.945, 0.972), vertGrad);
-                    float veilAlpha = clamp(mix(0.46, 0.18, luma) + cardVeilBoost, 0.0, 0.74);
-                    glassRgb = mix(vibrant, lightTint, veilAlpha);
+                    glassRgb = noBackdropRgb;
+                    outAlpha = noBackdropAlpha;
                 }
             } else {
                 // Start page / no-backdrop crystal glass surface
-                float vertGrad = clamp((p.y + halfSize.y) / max(uResolution.y, 1.0), 0.0, 1.0);
-                if (uIsDark > 0.5) {
-                    glassRgb = mix(float3(0.14, 0.145, 0.175), float3(0.08, 0.085, 0.105), vertGrad);
-                    outAlpha = 0.76;
-                } else {
-                    glassRgb = mix(float3(0.985, 0.99, 1.0), float3(0.92, 0.93, 0.96), vertGrad);
-                    outAlpha = 0.78;
-                }
+                glassRgb = noBackdropRgb;
+                outAlpha = noBackdropAlpha;
             }
 
-            // Soft top meniscus sheen
-            float topMask = smoothstep(0.20, -1.0, p.y / max(halfSize.y, 1.0));
-            float topBand = 1.0 - smoothstep(0.0, 13.0 * uDensity, distIn);
-            float topSheen = topMask * topBand * mix(0.14, 0.075, uIsDark);
-            glassRgb += float3(topSheen);
+            float specularStrength = 0.0;
+            if (inBevel) {
+                float hasLiveBackdrop = step(0.5, uHasBackdrop);
+                // Soft top meniscus sheen (tighter when no live backdrop so cold-boot pills stay crisp)
+                float topMask = 1.0 - smoothstep(-1.0, 0.20, p.y / max(halfSize.y, 1.0));
+                float topBandWidth = mix(5.5 * uDensity, 13.0 * uDensity, hasLiveBackdrop);
+                float topBand = 1.0 - smoothstep(0.0, topBandWidth, distIn);
+                float topSheen = topMask * topBand * mix(0.14, 0.075, uIsDark) * mix(0.42, 1.0, hasLiveBackdrop);
+                glassRgb += float3(topSheen);
 
-            // Subtle inner bottom depth shadow for carved 3D glass thickness
-            float bottomMask = smoothstep(-0.05, 1.0, p.y / max(halfSize.y, 1.0));
-            float innerDepth = bottomMask * smoothstep(4.2 * uDensity, 1.1 * uDensity, distIn) * (1.0 - smoothstep(1.1 * uDensity, 0.0, distIn));
-            glassRgb -= float3(innerDepth * mix(0.045, 0.08, uIsDark));
+                // Subtle inner bottom depth shadow for carved 3D glass thickness
+                if (distIn < 4.5 * uDensity) {
+                    float bottomMask = smoothstep(-0.05, 1.0, p.y / max(halfSize.y, 1.0));
+                    float innerDepth = bottomMask * (1.0 - smoothstep(1.1 * uDensity, 4.2 * uDensity, distIn)) * smoothstep(0.0, 1.1 * uDensity, distIn);
+                    glassRgb -= float3(innerDepth * mix(0.045, 0.08, uIsDark) * mix(0.55, 1.0, hasLiveBackdrop));
+                }
 
-            // Dual-angle directional Fresnel specular rim highlight
-            float rimWidth = 1.25 * uDensity;
-            float rimLine = smoothstep(rimWidth, 0.22 * uDensity, distIn);
+                // Dual-angle directional Fresnel specular rim highlight
+                float rimWidth = 1.25 * uDensity;
+                if (distIn < rimWidth) {
+                    float rimLine = 1.0 - smoothstep(0.22 * uDensity, rimWidth, distIn);
+                    float2 lightDir = normalize(float2(-0.52, -0.854));
+                    float primaryGlint = pow(max(dot(grad, lightDir), 0.0001), 1.85);
+                    float oppositeBounce = pow(max(dot(grad, -lightDir), 0.0001), 2.35) * mix(0.86, 0.62, hasLiveBackdrop);
+                    float baseFresnel = mix(0.28, 0.16, uIsDark);
+                    float glintGain = mix(0.65, 1.0, hasLiveBackdrop);
 
-            float2 lightDir = normalize(float2(-0.52, -0.854));
-            float primaryGlint = pow(max(dot(grad, lightDir), 0.0), 1.85);
-            float oppositeBounce = pow(max(dot(grad, -lightDir), 0.0), 2.35) * 0.62;
-            float baseFresnel = mix(0.28, 0.16, uIsDark);
+                    specularStrength = rimLine * (baseFresnel + primaryGlint * mix(0.92, 0.88, uIsDark) * glintGain + oppositeBounce * mix(0.66, 0.54, uIsDark) * glintGain);
+                    glassRgb = mix(glassRgb, float3(1.0), clamp(specularStrength, 0.0, 0.94));
+                }
 
-            float specularStrength = rimLine * (baseFresnel + primaryGlint * mix(0.92, 0.88, uIsDark) + oppositeBounce * mix(0.66, 0.54, uIsDark));
-            glassRgb = mix(glassRgb, float3(1.0), clamp(specularStrength, 0.0, 0.94));
-
-            // Razor-thin outer hairline in light mode so white glass stays crisp over #FFFFFF pages
-            if (uIsDark < 0.5) {
-                float outerHairline = smoothstep(0.85 * uDensity, 0.0, distIn) * 0.095;
-                glassRgb = mix(glassRgb, float3(0.0), outerHairline);
+                // Razor-thin outer hairline in light mode so white glass stays crisp over #FFFFFF pages
+                if (uIsDark < 0.5 && distIn < 0.9 * uDensity) {
+                    float outerHairline = (1.0 - smoothstep(0.0, 0.85 * uDensity, distIn)) * mix(0.125, 0.11, hasLiveBackdrop);
+                    glassRgb = mix(glassRgb, float3(0.0), outerHairline);
+                }
             }
 
             // Subtle interactive illumination boost on press/drag
             glassRgb += float3(uPressGlow * mix(0.09, 0.13, uIsDark));
 
             // Smooth anti-aliased capsule silhouette
-            float edgeAa = 1.0 - smoothstep(-0.6, 0.6, d);
+            float edgeAa = (d < -0.6) ? 1.0 : (1.0 - smoothstep(-0.6, 0.6, d));
             float finalAlpha = clamp(outAlpha + specularStrength * 0.28, 0.0, 1.0) * edgeAa;
             return half4(clamp(glassRgb, 0.0, 1.0) * finalAlpha, finalAlpha);
         }
@@ -377,10 +411,13 @@ internal fun LiquidGlassRegionBackdropLayer(
     boundsTopState: State<Float>? = null,
     anchorBottomState: State<Float>? = null,
     anchorCenterXState: State<Float>? = null,
+    useAnchorState: State<Boolean>? = null,
     fallbackBackdropState: State<BackdropSample?>? = null,
+    maxBlurSigmaDp: Float = CARD_MAX_BLUR_SIGMA_DP,
+    pressGlowState: State<Float>? = null,
     modifier: Modifier = Modifier,
 ) {
-    val sigmaDp = (blurAmount.coerceIn(0, 100) / 100f) * CARD_MAX_BLUR_SIGMA_DP
+    val sigmaDp = (blurAmount.coerceIn(0, 100) / 100f) * maxBlurSigmaDp
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shaderState is LiquidGlassRenderer.ShaderState) {
         val activeSampleState = remember(sampleState, fallbackBackdropState) {
             derivedStateOf { sampleState.value ?: fallbackBackdropState?.value }
@@ -392,12 +429,13 @@ internal fun LiquidGlassRegionBackdropLayer(
             boundsTopState = boundsTopState,
             anchorBottomState = anchorBottomState,
             anchorCenterXState = anchorCenterXState,
+            useAnchorState = useAnchorState,
             fallbackBounds = cardBoundsInWindow,
             isDark = isDark,
             cornerRadius = cornerRadius,
             sigmaDp = sigmaDp,
             extraBlur = extraBlur,
-            pressGlowState = null,
+            pressGlowState = pressGlowState,
             modifier = modifier,
         )
     } else {
@@ -406,8 +444,19 @@ internal fun LiquidGlassRegionBackdropLayer(
             modifier = modifier.drawBehind {
                 if (size.width <= 0f || size.height <= 0f) return@drawBehind
                 val radiusPx = cornerRadius.toPx().coerceAtMost(minOf(size.width, size.height) * 0.5f)
-                val originLeft = boundsLeftState?.value ?: cardBoundsInWindow.left
-                val originTop = boundsTopState?.value ?: cardBoundsInWindow.top
+                val useAnchor = useAnchorState?.value ?: (anchorBottomState != null || anchorCenterXState != null)
+                val anchorCx = if (useAnchor) anchorCenterXState?.value ?: 0f else 0f
+                val anchorB = if (useAnchor) anchorBottomState?.value ?: 0f else 0f
+                val originLeft = if (anchorCx > 0f) {
+                    anchorCx - size.width * 0.5f
+                } else {
+                    boundsLeftState?.value ?: cardBoundsInWindow.left
+                }
+                val originTop = if (anchorB > 0f) {
+                    anchorB - size.height
+                } else {
+                    boundsTopState?.value ?: cardBoundsInWindow.top
+                }
                 drawLiquidGlassSampleFallback(
                     sample = sampleState.value ?: fallbackBackdropState?.value,
                     originLeft = originLeft,
@@ -422,6 +471,55 @@ internal fun LiquidGlassRegionBackdropLayer(
     }
 }
 
+private data class BackdropCropSlice(
+    val srcX: Int,
+    val srcY: Int,
+    val srcW: Int,
+    val srcH: Int,
+    val translationX: Float,
+    val translationY: Float,
+    val scaleX: Float,
+    val scaleY: Float,
+)
+
+private fun computeBackdropCropSlice(
+    sample: BackdropSample,
+    originLeft: Float,
+    originTop: Float,
+    outerW: Float,
+    outerH: Float,
+    blurMarginPx: Float,
+): BackdropCropSlice? {
+    val src = sample.srcRectInWindow
+    val bmpW = sample.bitmap.width
+    val bmpH = sample.bitmap.height
+    if (src.width() <= 0f || src.height() <= 0f || bmpW <= 0 || bmpH <= 0 || outerW <= 0f || outerH <= 0f) {
+        return null
+    }
+    val sx = src.width() / bmpW.toFloat()
+    val sy = src.height() / bmpH.toFloat()
+    val visLeft = ((originLeft - src.left) / sx)
+    val visTop = ((originTop - src.top) / sy)
+    val visRight = ((originLeft + outerW - src.left) / sx)
+    val visBottom = ((originTop + outerH - src.top) / sy)
+    val marginX = kotlin.math.ceil(blurMarginPx / sx.coerceAtLeast(0.1f)).toInt().coerceAtLeast(1)
+    val marginY = kotlin.math.ceil(blurMarginPx / sy.coerceAtLeast(0.1f)).toInt().coerceAtLeast(1)
+    val srcX = (kotlin.math.floor(visLeft).toInt() - marginX).coerceIn(0, bmpW - 1)
+    val srcY = (kotlin.math.floor(visTop).toInt() - marginY).coerceIn(0, bmpH - 1)
+    val srcR = (kotlin.math.ceil(visRight).toInt() + marginX).coerceIn(srcX + 1, bmpW)
+    val srcB = (kotlin.math.ceil(visBottom).toInt() + marginY).coerceIn(srcY + 1, bmpH)
+    return BackdropCropSlice(
+        srcX = srcX,
+        srcY = srcY,
+        srcW = srcR - srcX,
+        srcH = srcB - srcY,
+        translationX = (src.left + srcX * sx) - originLeft,
+        translationY = (src.top + srcY * sy) - originTop,
+        scaleX = sx,
+        scaleY = sy,
+    )
+}
+
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 @Composable
 private fun LiquidGlassGpuSampleLayer(
@@ -431,6 +529,7 @@ private fun LiquidGlassGpuSampleLayer(
     boundsTopState: State<Float>?,
     anchorBottomState: State<Float>? = null,
     anchorCenterXState: State<Float>? = null,
+    useAnchorState: State<Boolean>? = null,
     fallbackBounds: RectF? = null,
     isDark: Boolean,
     cornerRadius: Dp?,
@@ -439,24 +538,58 @@ private fun LiquidGlassGpuSampleLayer(
     pressGlowState: State<Float>?,
     modifier: Modifier = Modifier,
 ) {
-    // Only triggers layout when source bitmap dimensions change (once on load / resize),
-    // never on per-frame pixel updates.
-    val bitmapSize by remember(sampleState) {
-        derivedStateOf {
-            val bmp = sampleState.value?.bitmap
-            if (bmp != null && bmp.width > 0 && bmp.height > 0) IntSize(bmp.width, bmp.height) else IntSize.Zero
-        }
+    // Only flips on null <-> non-null so the outer lens layer never invalidates on incoming
+    // backdrop frames (only the tiny inner bitmap layer redraws).
+    val hasBackdropState = remember(sampleState) {
+        derivedStateOf { sampleState.value != null }
     }
     // Updated synchronously during the same frame's layout pass and read strictly in
-    // the inner graphicsLayer (zero recomposition, zero 1-frame background drift).
+    // the inner layout/graphicsLayer/drawBehind (zero recomposition, zero 1-frame drift).
     val outerWidthState = remember { mutableFloatStateOf(0f) }
     val outerHeightState = remember { mutableFloatStateOf(0f) }
+    val density = androidx.compose.ui.platform.LocalDensity.current.density
+    val blurMarginPx = (sigmaDp * density * 2.5f).coerceAtLeast(8f * density)
+
+    fun currentSlice(): BackdropCropSlice? {
+        val sample = sampleState.value ?: return null
+        val outerW = outerWidthState.floatValue
+        val outerH = outerHeightState.floatValue
+        val useAnchor = useAnchorState?.value ?: (anchorBottomState != null || anchorCenterXState != null)
+        val anchorCx = if (useAnchor) anchorCenterXState?.value ?: 0f else 0f
+        val anchorB = if (useAnchor) anchorBottomState?.value ?: 0f else 0f
+        val originLeft = if (anchorCx > 0f && outerW > 0f) {
+            anchorCx - outerW * 0.5f
+        } else {
+            boundsLeftState?.value ?: fallbackBounds?.left ?: 0f
+        }
+        val originTop = if (anchorB > 0f && outerH > 0f) {
+            anchorB - outerH
+        } else {
+            boundsTopState?.value ?: fallbackBounds?.top ?: 0f
+        }
+        return computeBackdropCropSlice(sample, originLeft, originTop, outerW, outerH, blurMarginPx)
+    }
+
+    val noBackdropFallbackColor = if (isDark) Color(0xFF202229) else Color(0xFFF6F7FA)
+
     Box(
         modifier = modifier
             .layout { measurable, constraints ->
+                // Update outer dimensions BEFORE measuring the inner crop layer so the very
+                // first layout pass (e.g. returning from New Tab) never measures inner at 0x0.
+                if (constraints.hasBoundedWidth) {
+                    outerWidthState.floatValue = constraints.maxWidth.toFloat()
+                }
+                if (constraints.hasBoundedHeight) {
+                    outerHeightState.floatValue = constraints.maxHeight.toFloat()
+                }
                 val placeable = measurable.measure(constraints)
-                outerWidthState.floatValue = placeable.width.toFloat()
-                outerHeightState.floatValue = placeable.height.toFloat()
+                if (!constraints.hasBoundedWidth) {
+                    outerWidthState.floatValue = placeable.width.toFloat()
+                }
+                if (!constraints.hasBoundedHeight) {
+                    outerHeightState.floatValue = placeable.height.toFloat()
+                }
                 layout(placeable.width, placeable.height) {
                     placeable.place(0, 0)
                 }
@@ -465,7 +598,6 @@ private fun LiquidGlassGpuSampleLayer(
                 if (size.width <= 0f || size.height <= 0f) return@graphicsLayer
                 val rawRadius = cornerRadius?.toPx() ?: (minOf(size.width, size.height) * 0.5f)
                 val radiusPx = rawRadius.coerceAtMost(minOf(size.width, size.height) * 0.5f)
-                val hasBackdrop = sampleState.value != null
                 clip = true
                 renderEffect = shaderState.lensEffectFor(
                     width = size.width,
@@ -473,60 +605,55 @@ private fun LiquidGlassGpuSampleLayer(
                     radiusPx = radiusPx,
                     density = density,
                     isDark = isDark,
-                    hasBackdrop = hasBackdrop,
+                    hasBackdrop = hasBackdropState.value,
                     pressGlow = pressGlowState?.value ?: 0f,
                     extraBlur = extraBlur,
                 )
+            }
+            .drawBehind {
+                // Guarantee a non-empty RenderNode display list when there is no live backdrop
+                // so HWUI/Skia never elides the AGSL RuntimeShader pass.
+                if (!hasBackdropState.value) {
+                    drawRect(noBackdropFallbackColor)
+                }
             },
     ) {
-        if (bitmapSize != IntSize.Zero) {
-            // Run the separable Gaussian blur strictly at native bitmap resolution (~240x360 or 256x48),
-            // then hardware-upscale to window coordinates: mathematically equivalent softness with
-            // ~14-17x fewer blur pixels and zero RenderTarget reallocation during morph animations.
+        if (hasBackdropState.value) {
+            // Crop strictly to the visible native-res slice (+ blur margin) so the inner
+            // RenderNode stays compact near the bar with zero large negative translations
+            // and runs the separable Gaussian blur over only the visible pixels.
             Box(
                 modifier = Modifier
                     .layout { measurable, _ ->
-                        val w = bitmapSize.width
-                        val h = bitmapSize.height
+                        val slice = currentSlice()
+                        val w = slice?.srcW ?: 0
+                        val h = slice?.srcH ?: 0
                         val placeable = measurable.measure(Constraints.fixed(w, h))
                         layout(w, h) {
                             placeable.place(0, 0)
                         }
                     }
                     .graphicsLayer {
-                        val sample = sampleState.value ?: return@graphicsLayer
-                        val src = sample.srcRectInWindow
-                        val bmpW = sample.bitmap.width.toFloat()
-                        val bmpH = sample.bitmap.height.toFloat()
-                        if (src.width() <= 0f || src.height() <= 0f || bmpW <= 0f || bmpH <= 0f) return@graphicsLayer
-                        val anchorB = anchorBottomState?.value ?: 0f
-                        val anchorCx = anchorCenterXState?.value ?: 0f
-                        val outerW = outerWidthState.floatValue
-                        val outerH = outerHeightState.floatValue
-                        val originLeft = if (anchorCx > 0f && outerW > 0f) {
-                            anchorCx - outerW * 0.5f
-                        } else {
-                            boundsLeftState?.value ?: fallbackBounds?.left ?: 0f
-                        }
-                        val originTop = if (anchorB > 0f && outerH > 0f) {
-                            anchorB - outerH
-                        } else {
-                            boundsTopState?.value ?: fallbackBounds?.top ?: 0f
-                        }
-                        val sx = src.width() / bmpW
-                        val sy = src.height() / bmpH
+                        val slice = currentSlice() ?: return@graphicsLayer
                         transformOrigin = TransformOrigin(0f, 0f)
-                        translationX = src.left - originLeft
-                        translationY = src.top - originTop
-                        scaleX = sx
-                        scaleY = sy
+                        translationX = slice.translationX
+                        translationY = slice.translationY
+                        scaleX = slice.scaleX
+                        scaleY = slice.scaleY
                         val sigmaPx = sigmaDp * density
-                        renderEffect = shaderState.blurEffectFor(sigmaPx / sx, sigmaPx / sy)
+                        val clampedSigmaX = (sigmaPx / slice.scaleX.coerceAtLeast(0.1f)).coerceAtMost(64f)
+                        val clampedSigmaY = (sigmaPx / slice.scaleY.coerceAtLeast(0.1f)).coerceAtMost(64f)
+                        renderEffect = shaderState.blurEffectFor(clampedSigmaX, clampedSigmaY)
                     }
                     .drawBehind {
                         val sample = sampleState.value ?: return@drawBehind
+                        val slice = currentSlice() ?: return@drawBehind
                         drawImage(
                             image = sample.bitmap,
+                            srcOffset = IntOffset(slice.srcX, slice.srcY),
+                            srcSize = IntSize(slice.srcW, slice.srcH),
+                            dstOffset = IntOffset.Zero,
+                            dstSize = IntSize(slice.srcW, slice.srcH),
                             filterQuality = FilterQuality.Low,
                         )
                     },
@@ -650,5 +777,5 @@ internal fun rememberLiquidGlassSurfaceStyle(isDark: Boolean): Pair<Brush, Borde
     }
 }
 
-private const val BAR_MAX_BLUR_SIGMA_DP = 14f
-private const val CARD_MAX_BLUR_SIGMA_DP = 18f
+internal const val BAR_MAX_BLUR_SIGMA_DP = 14f
+internal const val CARD_MAX_BLUR_SIGMA_DP = 18f

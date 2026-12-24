@@ -110,21 +110,28 @@ class SessionStore(context: Context) {
 
     private fun parse(text: String): SessionState {
         val json = JSONObject(text)
+        val requestedActive = json.optInt(KEY_ACTIVE, 0)
+        var remappedActive = -1
         val tabs = json.optJSONArray(KEY_TABS)?.let { array ->
-            (0 until array.length()).mapNotNull { i ->
-                val tab = array.optJSONObject(i) ?: return@mapNotNull null
+            val list = mutableListOf<SavedTab>()
+            for (i in 0 until array.length()) {
+                val tab = array.optJSONObject(i) ?: continue
                 val isPrivate = tab.optBoolean(KEY_PRIVATE, false)
-                if (isPrivate) return@mapNotNull null
-                SavedTab(
-                    // A blank URL is a real tab -- a fresh one the user had open.
-                    // Dropping it would renumber the session and point
-                    // `activeIndex` at the wrong tab.
-                    url = tab.optString(KEY_URL),
-                    title = tab.optString(KEY_TITLE),
-                    scrollY = tab.optInt(KEY_SCROLL, 0),
-                    isPrivate = false,
+                if (isPrivate) continue
+                if (i == requestedActive) remappedActive = list.size
+                list.add(
+                    SavedTab(
+                        // A blank URL is a real tab -- a fresh one the user had open.
+                        // Dropping it would renumber the session and point
+                        // `activeIndex` at the wrong tab.
+                        url = tab.optString(KEY_URL),
+                        title = tab.optString(KEY_TITLE),
+                        scrollY = tab.optInt(KEY_SCROLL, 0),
+                        isPrivate = false,
+                    ),
                 )
             }
+            list
         }
         // Sessions written before tabs existed have the URL at the top level.
         // Read them as a one-tab session instead of discarding them: the file is
@@ -135,9 +142,14 @@ class SessionStore(context: Context) {
             legacyUrl != null -> listOf(SavedTab(legacyUrl, scrollY = json.optInt(KEY_SCROLL, 0)))
             else -> emptyList()
         }
+        val activeIndex = when {
+            tabs != null && remappedActive >= 0 -> remappedActive
+            tabs != null -> 0
+            else -> requestedActive
+        }.coerceIn(0, maxOf(0, resolved.lastIndex))
         return SessionState(
             tabs = resolved,
-            activeIndex = json.optInt(KEY_ACTIVE, 0).coerceIn(0, maxOf(0, resolved.lastIndex)),
+            activeIndex = activeIndex,
             savedAtMillis = json.optLong(KEY_SAVED_AT, 0L),
         )
     }

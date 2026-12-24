@@ -20,26 +20,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.AddToHomeScreen
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Extension
-import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material.icons.rounded.StarBorder
-import androidx.compose.material.icons.rounded.Tab
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -68,37 +54,19 @@ import dev.clearbrowser.R
 import dev.clearbrowser.core.data.ChromeItem
 import dev.clearbrowser.core.data.ChromeTheme
 
-private val QUICK_ACTION_ORDER = listOf(
-    ChromeItem.BACK,
-    ChromeItem.FORWARD,
-    ChromeItem.RELOAD,
-    ChromeItem.TABS,
-    ChromeItem.NEW_TAB,
-    ChromeItem.BOOKMARK_PAGE,
-    ChromeItem.SHARE,
-    ChromeItem.COPY_LINK,
-)
-
-private val DESTINATION_ORDER = listOf(
-    ChromeItem.BOOKMARKS,
-    ChromeItem.HISTORY,
-    ChromeItem.DOWNLOADS,
-    ChromeItem.EXTENSIONS,
-    ChromeItem.FIND_IN_PAGE,
-    ChromeItem.ADD_TO_HOMESCREEN,
-)
-
 /**
- * Option A unified overflow menu content designed to grow organically out of the
+ * Unified Quick menu content designed to grow organically out of the
  * bottom chrome bar inside the exact same glass surface.
  *
- * - Top: compact circular quick-action pills (only overflow items not on the bar)
- * - Middle: compact single-line rows for library & page tools
- * - Footer: Hide bar (if overflowed), quick Customize shortcut, and Settings
+ * - Top: compact circular quick-action pills (user-customizable Grid zone)
+ * - Middle: compact single-line rows (user-customizable List zone)
+ * - Footer: Hide bar / Settings (when not placed in bar/grid/list) and Customize shortcut
  */
 @Composable
 internal fun OrganicMenuContent(
     chromeLayout: List<ChromeItem>,
+    quickMenuGridLayout: List<ChromeItem> = ChromeItem.DEFAULT_QUICK_MENU_GRID,
+    quickMenuListLayout: List<ChromeItem> = ChromeItem.DEFAULT_QUICK_MENU_LIST,
     chromeTheme: ChromeTheme,
     isDark: Boolean,
     canGoBack: Boolean,
@@ -122,23 +90,66 @@ internal fun OrganicMenuContent(
     onFindInPage: () -> Unit,
     onShare: () -> Unit,
     onCopyLink: () -> Unit,
-    onAddToHomeScreen: () -> Unit,
     onHideChrome: () -> Unit,
     onOpenCustomizer: () -> Unit,
     onSettings: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val overflowSet = remember(chromeLayout) { ChromeItem.overflowItems(chromeLayout).toSet() }
-    val quickActions = remember(overflowSet) { QUICK_ACTION_ORDER.filter { it in overflowSet } }
-    val destinations = remember(overflowSet) { DESTINATION_ORDER.filter { it in overflowSet } }
-    val showHideBar = ChromeItem.HIDE_CHROME in overflowSet
-    val showSettings = ChromeItem.SETTINGS in overflowSet
+    val sections = remember(chromeLayout, quickMenuGridLayout, quickMenuListLayout) {
+        ChromeItem.resolveQuickMenuSections(
+            barLayout = chromeLayout,
+            gridLayout = quickMenuGridLayout,
+            listLayout = quickMenuListLayout,
+        )
+    }
+    val quickActions = sections.grid
+    val destinations = sections.list
+    val showHideBar = ChromeItem.HIDE_CHROME in sections.footer
+    val showCustomize = ChromeItem.CUSTOMIZE in sections.footer
+    val showSettings = ChromeItem.SETTINGS in sections.footer
+    val showFooter = showHideBar || showCustomize || showSettings
+
+    fun isItemEnabled(item: ChromeItem): Boolean = when (item) {
+        ChromeItem.BACK -> canGoBack
+        ChromeItem.FORWARD -> canGoForward
+        ChromeItem.BOOKMARK_PAGE -> canBookmark
+        ChromeItem.SHARE, ChromeItem.COPY_LINK -> canShare
+        else -> true
+    }
+
+    fun triggerItem(item: ChromeItem) {
+        onDismiss()
+        when (item) {
+            ChromeItem.BACK -> onBack()
+            ChromeItem.FORWARD -> onForward()
+            ChromeItem.RELOAD -> if (isLoading) onStop() else onReload()
+            ChromeItem.TABS -> onOpenTabs()
+            ChromeItem.NEW_TAB -> onNewTab()
+            ChromeItem.BOOKMARK_PAGE -> onToggleBookmark()
+            ChromeItem.BOOKMARKS -> onBookmarks()
+            ChromeItem.HISTORY -> onHistory()
+            ChromeItem.DOWNLOADS -> onDownloads()
+            ChromeItem.EXTENSIONS -> onExtensions()
+            ChromeItem.FIND_IN_PAGE -> onFindInPage()
+            ChromeItem.SHARE -> onShare()
+            ChromeItem.COPY_LINK -> onCopyLink()
+            ChromeItem.HIDE_CHROME -> onHideChrome()
+            ChromeItem.CUSTOMIZE -> onOpenCustomizer()
+            ChromeItem.SETTINGS -> onSettings()
+            ChromeItem.ADDRESS, ChromeItem.MENU -> Unit
+        }
+    }
 
     val dividerColor = if (chromeTheme == ChromeTheme.LIQUID_GLASS || chromeTheme == ChromeTheme.CLEAR) {
-        if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.08f)
+        if (isDark) Color.White.copy(alpha = 0.13f) else Color.Black.copy(alpha = 0.10f)
     } else {
         MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.30f)
+    }
+    val secondaryIconTint = if (chromeTheme == ChromeTheme.LIQUID_GLASS || chromeTheme == ChromeTheme.CLEAR) {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.80f)
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     val maxMenuHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp - 190)
@@ -150,52 +161,49 @@ internal fun OrganicMenuContent(
             .fillMaxWidth()
             .heightIn(max = maxMenuHeight)
             .verticalScroll(rememberScrollState())
-            .padding(start = 10.dp, end = 10.dp, top = 12.dp, bottom = 6.dp),
+            .padding(
+                top = if (quickActions.isNotEmpty()) 0.dp else 6.dp,
+                bottom = 2.dp,
+            ),
     ) {
         if (quickActions.isNotEmpty()) {
-            // Keep rows symmetrical and compact: up to 5 on a single row, otherwise balanced rows of 4.
-            val perRow = if (quickActions.size <= 5) quickActions.size else 4
+            // Exact uniform grid: identical left, right, top, bottom, horizontal, and vertical gaps.
+            val perRow = if (quickActions.size <= 4) quickActions.size else 4
             val rows = remember(quickActions, perRow) { quickActions.chunked(perRow) }
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                rows.forEach { rowItems ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        rowItems.forEach { item ->
-                            QuickActionPill(
-                                item = item,
-                                isDark = isDark,
-                                chromeTheme = chromeTheme,
-                                enabled = when (item) {
-                                    ChromeItem.BACK -> canGoBack
-                                    ChromeItem.FORWARD -> canGoForward
-                                    ChromeItem.BOOKMARK_PAGE -> canBookmark
-                                    ChromeItem.SHARE, ChromeItem.COPY_LINK -> canShare
-                                    else -> true
-                                },
-                                isLoading = isLoading,
-                                isBookmarked = isBookmarked,
-                                tabCount = tabCount,
-                                onClick = {
-                                    onDismiss()
-                                    when (item) {
-                                        ChromeItem.BACK -> onBack()
-                                        ChromeItem.FORWARD -> onForward()
-                                        ChromeItem.RELOAD -> if (isLoading) onStop() else onReload()
-                                        ChromeItem.TABS -> onOpenTabs()
-                                        ChromeItem.NEW_TAB -> onNewTab()
-                                        ChromeItem.BOOKMARK_PAGE -> onToggleBookmark()
-                                        ChromeItem.SHARE -> onShare()
-                                        ChromeItem.COPY_LINK -> onCopyLink()
-                                        else -> Unit
-                                    }
-                                },
-                            )
+            androidx.compose.foundation.layout.BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val pillSize = 52.dp
+                val rawGap = (maxWidth - pillSize * perRow) / (perRow + 1)
+                val gridGap = if (perRow >= 4) rawGap.coerceAtLeast(6.dp) else rawGap.coerceIn(6.dp, 16.dp)
+                val rowWidth = pillSize * perRow + gridGap * (perRow - 1)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = gridGap),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(gridGap),
+                ) {
+                    rows.forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.width(rowWidth),
+                            horizontalArrangement = Arrangement.spacedBy(gridGap),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            rowItems.forEach { item ->
+                                QuickActionPill(
+                                    item = item,
+                                    isDark = isDark,
+                                    chromeTheme = chromeTheme,
+                                    pillSize = pillSize,
+                                    enabled = isItemEnabled(item),
+                                    isLoading = isLoading,
+                                    isBookmarked = isBookmarked,
+                                    tabCount = tabCount,
+                                    onClick = { triggerItem(item) },
+                                )
+                            }
+                            repeat(perRow - rowItems.size) {
+                                Spacer(modifier = Modifier.size(pillSize))
+                            }
                         }
                     }
                 }
@@ -206,149 +214,124 @@ internal fun OrganicMenuContent(
             HorizontalDivider(
                 color = dividerColor,
                 thickness = 0.6.dp,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
+                modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 6.dp),
             )
-        } else if (quickActions.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(8.dp))
         }
 
         if (destinations.isNotEmpty()) {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
                 destinations.forEach { item ->
-                    when (item) {
-                        ChromeItem.BOOKMARKS -> OrganicMenuRow(
-                            icon = Icons.Rounded.Bookmarks,
-                            label = stringResource(R.string.menu_bookmarks),
-                            onClick = {
-                                onDismiss()
-                                onBookmarks()
-                            },
-                        )
-                        ChromeItem.HISTORY -> OrganicMenuRow(
-                            icon = Icons.Rounded.History,
-                            label = stringResource(R.string.menu_history),
-                            onClick = {
-                                onDismiss()
-                                onHistory()
-                            },
-                        )
-                        ChromeItem.DOWNLOADS -> OrganicMenuRow(
-                            icon = Icons.Rounded.Download,
-                            label = stringResource(R.string.menu_downloads),
-                            onClick = {
-                                onDismiss()
-                                onDownloads()
-                            },
-                        )
-                        ChromeItem.EXTENSIONS -> OrganicMenuRow(
-                            icon = Icons.Rounded.Extension,
-                            label = stringResource(R.string.menu_extensions),
-                            onClick = {
-                                onDismiss()
-                                onExtensions()
-                            },
-                        )
-                        ChromeItem.FIND_IN_PAGE -> OrganicMenuRow(
-                            icon = Icons.Rounded.Search,
-                            label = stringResource(R.string.menu_find_in_page),
-                            onClick = {
-                                onDismiss()
-                                onFindInPage()
-                            },
-                        )
-                        ChromeItem.ADD_TO_HOMESCREEN -> if (canShare) {
-                            OrganicMenuRow(
-                                icon = Icons.AutoMirrored.Rounded.AddToHomeScreen,
-                                label = stringResource(R.string.menu_add_to_homescreen),
-                                onClick = {
-                                    onDismiss()
-                                    onAddToHomeScreen()
-                                },
-                            )
-                        }
-                        else -> Unit
+                    val enabled = isItemEnabled(item)
+                    val label = when {
+                        item == ChromeItem.TABS -> stringResource(R.string.chrome_tabs_count, tabCount)
+                        item == ChromeItem.RELOAD && isLoading -> stringResource(R.string.chrome_reload_stop)
+                        item == ChromeItem.BOOKMARK_PAGE && isBookmarked -> stringResource(R.string.chrome_item_remove_bookmark)
+                        else -> chromeItemLabel(item)
                     }
+                    val icon = when {
+                        item == ChromeItem.RELOAD && isLoading -> Icons.Rounded.Close
+                        item == ChromeItem.BOOKMARK_PAGE && isBookmarked -> Icons.Rounded.Star
+                        else -> chromeItemIcon(item)
+                    }
+                    val tint = if (item == ChromeItem.BOOKMARK_PAGE && isBookmarked) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        secondaryIconTint
+                    }
+                    OrganicMenuRow(
+                        icon = icon,
+                        label = label,
+                        iconTint = tint,
+                        enabled = enabled,
+                        onClick = { triggerItem(item) },
+                    )
                 }
             }
         }
 
-        // Compact footer: Hide bar (if not on bar), Customize shortcut, Settings (if not on bar)
-        HorizontalDivider(
-            color = dividerColor,
-            thickness = 0.6.dp,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            if (showHideBar) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable {
-                            onDismiss()
-                            onHideChrome()
-                        }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(19.dp),
-                    )
-                    Text(
-                        text = stringResource(R.string.chrome_item_hide_short),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                    )
-                }
-            } else {
-                Spacer(modifier = Modifier.width(4.dp))
-            }
-
+        // Compact footer: only rendered when at least one footer item remains unplaced elsewhere
+        if (showFooter) {
+            HorizontalDivider(
+                color = dividerColor,
+                thickness = 0.6.dp,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+            )
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                IconButton(
-                    onClick = {
-                        onDismiss()
-                        onOpenCustomizer()
-                    },
-                    modifier = Modifier.size(44.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Tune,
-                        contentDescription = stringResource(R.string.menu_customize_chrome),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(19.dp),
-                    )
-                }
-                if (showSettings) {
-                    IconButton(
-                        onClick = {
-                            onDismiss()
-                            onSettings()
-                        },
-                        modifier = Modifier.size(44.dp),
+                if (showHideBar) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                onDismiss()
+                                onHideChrome()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Settings,
-                            contentDescription = stringResource(R.string.menu_settings),
-                            tint = MaterialTheme.colorScheme.onSurface,
+                            imageVector = Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = secondaryIconTint,
                             modifier = Modifier.size(19.dp),
                         )
+                        Text(
+                            text = stringResource(R.string.chrome_item_hide_short),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                        )
+                    }
+                } else {
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (showCustomize) {
+                        IconButton(
+                            onClick = {
+                                onDismiss()
+                                onOpenCustomizer()
+                            },
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = stringResource(R.string.menu_customize_chrome),
+                                tint = secondaryIconTint,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+                    if (showSettings) {
+                        IconButton(
+                            onClick = {
+                                onDismiss()
+                                onSettings()
+                            },
+                            modifier = Modifier.size(44.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Settings,
+                                contentDescription = stringResource(R.string.menu_settings),
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -358,7 +341,7 @@ internal fun OrganicMenuContent(
         HorizontalDivider(
             color = dividerColor,
             thickness = 0.6.dp,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp),
         )
     }
 }
@@ -376,20 +359,26 @@ internal fun OrganicReloadContent(
     modifier: Modifier = Modifier,
 ) {
     val dividerColor = if (chromeTheme == ChromeTheme.LIQUID_GLASS || chromeTheme == ChromeTheme.CLEAR) {
-        if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.08f)
+        if (isDark) Color.White.copy(alpha = 0.13f) else Color.Black.copy(alpha = 0.10f)
     } else {
         MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.30f)
+    }
+    val secondaryIconTint = if (chromeTheme == ChromeTheme.LIQUID_GLASS || chromeTheme == ChromeTheme.CLEAR) {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.80f)
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 10.dp, end = 10.dp, top = 10.dp, bottom = 4.dp),
+            .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 2.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         OrganicMenuRow(
             icon = Icons.Rounded.Bolt,
             label = stringResource(R.string.reload_hard),
+            iconTint = secondaryIconTint,
             onClick = {
                 onDismiss()
                 onHardReload()
@@ -398,6 +387,7 @@ internal fun OrganicReloadContent(
         OrganicMenuRow(
             icon = Icons.Rounded.DeleteSweep,
             label = stringResource(R.string.reload_empty_cache),
+            iconTint = secondaryIconTint,
             onClick = {
                 onDismiss()
                 onEmptyCacheAndReload()
@@ -419,6 +409,7 @@ private fun QuickActionPill(
     item: ChromeItem,
     isDark: Boolean,
     chromeTheme: ChromeTheme,
+    pillSize: androidx.compose.ui.unit.Dp = 52.dp,
     enabled: Boolean,
     isLoading: Boolean,
     isBookmarked: Boolean,
@@ -436,26 +427,20 @@ private fun QuickActionPill(
         when (chromeTheme) {
             ChromeTheme.LIQUID_GLASS -> BorderStroke(
                 0.8.dp,
-                if (isDark) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.65f),
+                if (isDark) Color.White.copy(alpha = 0.24f) else Color.Black.copy(alpha = 0.09f),
             )
             ChromeTheme.CLEAR -> BorderStroke(
                 0.8.dp,
-                if (isDark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.10f),
+                if (isDark) Color.White.copy(alpha = 0.18f) else Color.Black.copy(alpha = 0.12f),
             )
             else -> null
         }
     }
 
-    val icon = when (item) {
-        ChromeItem.BACK -> Icons.AutoMirrored.Rounded.ArrowBack
-        ChromeItem.FORWARD -> Icons.AutoMirrored.Rounded.ArrowForward
-        ChromeItem.RELOAD -> if (isLoading) Icons.Rounded.Close else Icons.Rounded.Refresh
-        ChromeItem.TABS -> Icons.Rounded.Tab
-        ChromeItem.NEW_TAB -> Icons.Rounded.Add
-        ChromeItem.BOOKMARK_PAGE -> if (isBookmarked) Icons.Rounded.Star else Icons.Rounded.StarBorder
-        ChromeItem.SHARE -> Icons.Rounded.Share
-        ChromeItem.COPY_LINK -> Icons.Rounded.ContentCopy
-        else -> Icons.Rounded.Settings
+    val icon = when {
+        item == ChromeItem.RELOAD && isLoading -> Icons.Rounded.Close
+        item == ChromeItem.BOOKMARK_PAGE && isBookmarked -> Icons.Rounded.Star
+        else -> chromeItemIcon(item)
     }
     val activeTint = if (item == ChromeItem.BOOKMARK_PAGE && isBookmarked) {
         MaterialTheme.colorScheme.primary
@@ -471,8 +456,8 @@ private fun QuickActionPill(
 
     Box(
         modifier = Modifier
-            .size(48.dp)
-            .alpha(if (enabled) 1f else 0.36f)
+            .size(pillSize)
+            .alpha(if (enabled) 1f else 0.42f)
             .clip(CircleShape)
             .background(pillBg)
             .then(if (pillBorder != null) Modifier.border(pillBorder, CircleShape) else Modifier)
@@ -522,22 +507,25 @@ private fun QuickActionPill(
 private fun OrganicMenuRow(
     icon: ImageVector,
     label: String,
+    iconTint: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.42f)
             .clip(MenuRowShape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
             modifier = Modifier.size(20.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            tint = iconTint,
         )
         Text(
             text = label,

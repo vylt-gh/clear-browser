@@ -42,6 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.style.TextOverflow
 import dev.clearbrowser.R
 import dev.clearbrowser.core.engine.ClearGeckoRuntime
 import dev.clearbrowser.core.engine.ExtensionInfo
@@ -153,6 +154,9 @@ fun ExtensionsSheet(
                                         text = ext.name,
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
                                     )
                                     Surface(
                                         shape = RoundedCornerShape(6.dp),
@@ -162,6 +166,8 @@ fun ExtensionsSheet(
                                             text = if (ext.isBuiltIn) "Built-in" else "Add-on",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (ext.isBuiltIn) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onTertiaryContainer,
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                         )
                                     }
@@ -178,7 +184,7 @@ fun ExtensionsSheet(
                             if (!ext.isBuiltIn) {
                                 IconButton(
                                     onClick = { onUninstall(ext.id) },
-                                    modifier = Modifier.size(32.dp),
+                                    modifier = Modifier.size(48.dp),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.DeleteOutline,

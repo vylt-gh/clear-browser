@@ -95,7 +95,7 @@
     <string name="menu_liquid_glass_blur">Liquid Glass blur</string>
     <string name="menu_liquid_glass_blur_subtitle">Adjust optical background softness (0% = crystal clear)</string>
     <string name="menu_customize_chrome">Customize chrome bar</string>
-    <string name="menu_customize_chrome_subtitle">Drag and drop buttons between the bar and three-dots menu</string>
+    <string name="menu_customize_chrome_subtitle">Drag items between the bar, Quick menu grid, and list</string>
     <string name="menu_compact_chrome_width">Compact bar width</string>
     <string name="menu_compact_chrome_width_subtitle">Shrink the bar to fit its buttons and site address</string>
     <string name="menu_swipe_up_menu">Swipe up for quick menu</string>
@@ -105,12 +105,17 @@
     <string name="minimized_style_handle">Orb handle</string>
     <string name="minimized_style_safari">Mini URL bar</string>
     <string name="customizer_title">Customize Chrome</string>
-    <string name="customizer_subtitle">Drag buttons into the bar, or drag them back out to the menu</string>
+    <string name="customizer_subtitle">Drag between the bar, Quick menu grid, and list</string>
     <string name="customizer_bar_label">Chrome bar (%1$d/%2$d)</string>
-    <string name="customizer_menu_label">In three-dots menu</string>
+    <string name="customizer_menu_label">Quick menu</string>
+    <string name="customizer_grid_label">Grid</string>
+    <string name="customizer_list_label">List</string>
+    <string name="customizer_footer_label">Footer</string>
+    <string name="customizer_empty_grid">Drop items here for circular pills</string>
+    <string name="customizer_empty_list">Drop items here for list rows</string>
     <string name="customizer_reset">Reset</string>
     <string name="customizer_done">Done</string>
-    <string name="customizer_drop_to_remove">Drop here to move to menu</string>
+    <string name="customizer_drop_to_remove">Drop in Quick menu to remove from bar</string>
     <string name="customizer_bar_full_swap">Bar full — drop on a button to swap</string>
     <string name="customizer_required_hint">Address and menu stay in the bar</string>
     <string name="customizer_required_swipe_hint">Menu is hidden while swipe-up is enabled</string>
@@ -125,8 +130,8 @@
     <string name="chrome_item_bookmark_page">Bookmark</string>
     <string name="chrome_item_remove_bookmark">Remove bookmark</string>
     <string name="chrome_item_tabs">Tabs</string>
-    <string name="chrome_item_homescreen_short">Home screen</string>
     <string name="chrome_item_hide_short">Hide bar</string>
+    <string name="chrome_item_customize_short">Customize</string>
     <string name="chrome_item_share_short">Share</string>
 
     <string name="menu_find_in_page">Find in page</string>
@@ -176,9 +181,6 @@
     <string name="extensions_footer_hint">Manifest V2 extensions run with full capabilities directly on Mozilla GeckoView.</string>
     <string name="menu_share">Share…</string>
     <string name="menu_copy_link">Copy link</string>
-    <string name="menu_add_to_homescreen">Add to Home screen</string>
-    <string name="toast_adding_to_homescreen">Adding to Home screen…</string>
-    <string name="toast_shortcut_not_supported">Your home screen does not support pinned shortcuts</string>
     <string name="menu_hide_chrome">Hide navigation bar</string>
     <string name="toast_link_copied">Link copied to clipboard</string>
     <string name="settings_text_zoom">Text scaling</string>

@@ -28,26 +28,37 @@ fun normalizeWebUrl(url: String): String? {
     val scheme = trimmed.substring(0, schemeEnd).lowercase()
     if (scheme != "http" && scheme != "https") return null
     val rest = trimmed.substring(schemeEnd + 3).substringBefore('#')
-    val pathStart = rest.indexOfFirst { it == '/' || it == '?' }
+    val pathStart = rest.indexOfFirst { it == '/' || it == '\\' || it == '?' }
     val rawAuthority = if (pathStart >= 0) rest.substring(0, pathStart) else rest
     val suffix = if (pathStart >= 0) rest.substring(pathStart) else ""
     if (rawAuthority.isBlank()) return null
 
+    // Strip embedded credentials so plaintext user:pass@ is never persisted in history/bookmarks.
     val atIdx = rawAuthority.lastIndexOf('@')
-    val userinfo = if (atIdx >= 0) rawAuthority.substring(0, atIdx + 1) else ""
     val hostPort = if (atIdx >= 0) rawAuthority.substring(atIdx + 1) else rawAuthority
     val (rawHost, rawPort) = if (hostPort.startsWith("[")) {
         val close = hostPort.indexOf(']')
         if (close < 0) return null
         val h = hostPort.substring(0, close + 1)
-        val p = if (close + 1 < hostPort.length && hostPort[close + 1] == ':') hostPort.substring(close + 2) else ""
+        val p = if (close + 1 < hostPort.length) {
+            if (hostPort[close + 1] != ':') return null
+            hostPort.substring(close + 2)
+        } else ""
         h to p
     } else {
         hostPort.substringBefore(':') to hostPort.substringAfter(':', "")
     }
     if (rawHost.isBlank()) return null
+    val normalizedPort = if (rawPort.isNotEmpty()) {
+        if (!rawPort.all { it in '0'..'9' }) return null
+        val parsed = rawPort.toIntOrNull() ?: return null
+        if (parsed !in 1..65535) return null
+        parsed.toString()
+    } else {
+        ""
+    }
     val normalizedHost = rawHost.lowercase()
     val defaultPort = if (scheme == "https") "443" else "80"
-    val portPart = if (rawPort.isNotEmpty() && rawPort != defaultPort) ":$rawPort" else ""
-    return "$scheme://$userinfo$normalizedHost$portPart$suffix"
+    val portPart = if (normalizedPort.isNotEmpty() && normalizedPort != defaultPort) ":$normalizedPort" else ""
+    return "$scheme://$normalizedHost$portPart$suffix"
 }

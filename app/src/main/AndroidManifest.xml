@@ -86,6 +86,14 @@
             </intent-filter>
         </activity>
 
+        <receiver
+            android:name=".DownloadCancelReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="dev.clearbrowser.ACTION_CANCEL_DOWNLOAD" />
+            </intent-filter>
+        </receiver>
+
         <!--
           Needed to hand a camera app somewhere to write the photo.
 

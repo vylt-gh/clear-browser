@@ -335,10 +335,10 @@ class ChromeBackdropSampler(
         }
 
         if (useRealBounds && bb > bt && br > bl) {
-            barLeft = (bl - surfaceLoc[0]).toInt().coerceIn(0, (width - 1).coerceAtLeast(0))
-            barTop = (bt - surfaceLoc[1]).toInt().coerceIn(0, (height - 1).coerceAtLeast(0))
-            barRight = (br - surfaceLoc[0]).toInt().coerceIn((barLeft + 1).coerceAtMost(width), width)
-            barBottom = (bb - surfaceLoc[1]).toInt().coerceIn((barTop + 1).coerceAtMost(height), height)
+            barLeft = (bl - surfaceLoc[0]).toInt()
+            barTop = (bt - surfaceLoc[1]).toInt()
+            barRight = (br - surfaceLoc[0]).toInt()
+            barBottom = (bb - surfaceLoc[1]).toInt()
         } else {
             val insets = surfaceView.rootWindowInsets
             val navLeft: Int
@@ -364,16 +364,16 @@ class ChromeBackdropSampler(
             }
             val rootW = surfaceView.rootView?.width?.takeIf { it > 0 } ?: width
             val rootH = surfaceView.rootView?.height?.takeIf { it > 0 } ?: height
-            barBottom = (rootH - bottomInset - marginPx - surfaceLoc[1]).coerceIn(barHeightPx, height)
-            barTop = (barBottom - barHeightPx).coerceAtLeast(0)
-            barLeft = (navLeft + marginPx - surfaceLoc[0]).coerceIn(0, (width - 1).coerceAtLeast(0))
-            barRight = (rootW - navRight - marginPx - surfaceLoc[0]).coerceIn((barLeft + 1).coerceAtMost(width), width)
+            barBottom = rootH - bottomInset - marginPx - surfaceLoc[1]
+            barTop = barBottom - barHeightPx
+            barLeft = navLeft + marginPx - surfaceLoc[0]
+            barRight = rootW - navRight - marginPx - surfaceLoc[0]
         }
 
-        val localLeft = (barLeft - padPx).coerceAtLeast(0)
-        val localTop = (barTop - padPx).coerceAtLeast(0)
-        val localRight = (barRight + padPx).coerceAtMost(width)
-        val localBottom = (barBottom + padPx).coerceAtMost(height)
+        val localLeft = (barLeft - padPx).coerceIn(0, width)
+        val localTop = (barTop - padPx).coerceIn(0, height)
+        val localRight = (barRight + padPx).coerceIn(0, width)
+        val localBottom = (barBottom + padPx).coerceIn(0, height)
         if (localRight <= localLeft || localBottom <= localTop) {
             finishSampling(reqGen)
             return
@@ -451,6 +451,12 @@ class ChromeBackdropSampler(
                                     }
                                 }
                             }
+                        } else if (valid && result != PixelCopy.SUCCESS) {
+                            val nowMs = SystemClock.uptimeMillis()
+                            if (nowMs - lastCopyErrorLogMs > 500L) {
+                                lastCopyErrorLogMs = nowMs
+                                Log.w(TAG, "PixelCopy non-success=$result src=$reusableSrcRect win=${surfaceView.width}x${surfaceView.height}")
+                            }
                         }
                     } catch (e: Exception) {
                         Log.w(TAG, "Backdrop sample failed", e)
@@ -469,6 +475,8 @@ class ChromeBackdropSampler(
             Log.w(TAG, "PixelCopy request failed", e)
         }
     }
+
+    private var lastCopyErrorLogMs = 0L
 
     private fun finishSampling(reqGen: Long): Boolean {
         val dispatchPending: Boolean
@@ -847,10 +855,10 @@ class RegionBackdropSampler(
         surfaceView.getLocationInWindow(surfaceLoc)
         val padPx = if (liquidMode) ChromeBackdropSampler.LIQUID_BACKDROP_PAD_DP * density else 0f
 
-        val localLeft = (boundsInWindow.left - padPx - surfaceLoc[0]).toInt().coerceIn(0, (width - 1).coerceAtLeast(0))
-        val localTop = (boundsInWindow.top - padPx - surfaceLoc[1]).toInt().coerceIn(0, (height - 1).coerceAtLeast(0))
-        val localRight = (boundsInWindow.right + padPx - surfaceLoc[0]).toInt().coerceIn((localLeft + 1).coerceAtMost(width), width)
-        val localBottom = (boundsInWindow.bottom + padPx - surfaceLoc[1]).toInt().coerceIn((localTop + 1).coerceAtMost(height), height)
+        val localLeft = (boundsInWindow.left - padPx - surfaceLoc[0]).toInt().coerceIn(0, width)
+        val localTop = (boundsInWindow.top - padPx - surfaceLoc[1]).toInt().coerceIn(0, height)
+        val localRight = (boundsInWindow.right + padPx - surfaceLoc[0]).toInt().coerceIn(0, width)
+        val localBottom = (boundsInWindow.bottom + padPx - surfaceLoc[1]).toInt().coerceIn(0, height)
         if (localRight <= localLeft || localBottom <= localTop) {
             finishSampling(reqGen)
             return
@@ -967,6 +975,12 @@ class RegionBackdropSampler(
                                     }
                                 }
                             }
+                        } else if (valid && result != PixelCopy.SUCCESS) {
+                            val nowMs = SystemClock.uptimeMillis()
+                            if (nowMs - lastCopyErrorLogMs > 500L) {
+                                lastCopyErrorLogMs = nowMs
+                                Log.w(TAG, "PixelCopy non-success=$result src=$reusableSrcRect win=${surfaceView.width}x${surfaceView.height}")
+                            }
                         }
                     } catch (e: Exception) {
                         Log.w(TAG, "Region backdrop sample failed", e)
@@ -985,6 +999,8 @@ class RegionBackdropSampler(
             Log.w(TAG, "Region PixelCopy request failed", e)
         }
     }
+
+    private var lastCopyErrorLogMs = 0L
 
     private fun finishSampling(reqGen: Long): Boolean {
         val dispatchPending: Boolean

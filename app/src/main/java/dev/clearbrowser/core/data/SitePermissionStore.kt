@@ -65,11 +65,14 @@ class SitePermissionStore internal constructor(private val file: File) {
         val cleanOrigin = originKey(origin)
         val cleanType = permissionType.trim()
         if (cleanOrigin.isEmpty() || cleanType.isEmpty()) return
+        val hasSchemePort = extractSchemePort(origin) != null
         val normType = cleanType.lowercase()
         synchronized(lock) {
             val current = _permissions.value.toMutableList()
             current.removeAll {
-                originKey(it.origin) == cleanOrigin && it.permissionType.trim().lowercase() == normType
+                val entryKey = originKey(it.origin)
+                val typeMatches = it.permissionType.trim().lowercase() == normType
+                typeMatches && (entryKey == cleanOrigin || (hasSchemePort && entryKey == host))
             }
             current.add(0, SitePermission(cleanOrigin, cleanType, atMillis))
             _permissions.value = current
@@ -92,10 +95,12 @@ class SitePermissionStore internal constructor(private val file: File) {
         val pType = permissionType.trim().lowercase()
         if (pType.isEmpty()) return false
         val reqSchemePort = extractSchemePort(origin)
+        if (origin.contains("://") && reqSchemePort == null) return false
         return _permissions.value.any {
             val entryHost = extractHost(it.origin)
             if (entryHost != cleanHost) return@any false
             val entrySchemePort = extractSchemePort(it.origin)
+            if (it.origin.contains("://") && entrySchemePort == null) return@any false
             if (entrySchemePort != reqSchemePort && entrySchemePort != null && reqSchemePort != null) {
                 return@any false
             }
@@ -106,7 +111,11 @@ class SitePermissionStore internal constructor(private val file: File) {
 
     private fun originKey(raw: String): String {
         val host = extractHost(raw)
+        if (host.isEmpty()) return ""
+        val trimmed = raw.trim()
+        val hasScheme = trimmed.contains("://")
         val sp = extractSchemePort(raw)
+        if (hasScheme && sp == null) return ""
         return if (sp != null) "${sp.first}://$host:${sp.second}" else host
     }
 
@@ -124,12 +133,15 @@ class SitePermissionStore internal constructor(private val file: File) {
         val scheme = trimmed.substring(0, schemeEnd)
         val authority = trimmed.substring(schemeEnd + 3)
             .substringBefore('/')
+            .substringBefore('\\')
             .substringBefore('?')
             .substringBefore('#')
             .substringAfterLast('@')
         val portStr = if (authority.startsWith("[")) {
             val closeIdx = authority.indexOf(']')
-            if (closeIdx >= 0 && closeIdx + 1 < authority.length && authority[closeIdx + 1] == ':') {
+            if (closeIdx < 0) return null
+            if (closeIdx + 1 < authority.length) {
+                if (authority[closeIdx + 1] != ':') return null
                 authority.substring(closeIdx + 2)
             } else ""
         } else {
@@ -141,7 +153,15 @@ class SitePermissionStore internal constructor(private val file: File) {
             "ftp" -> 21
             else -> -1
         }
-        val port = portStr.toIntOrNull() ?: defaultPort
+        val port = if (portStr.isEmpty()) {
+            if (defaultPort < 0) return null
+            defaultPort
+        } else {
+            if (!portStr.all { it in '0'..'9' }) return null
+            val parsed = portStr.toIntOrNull()
+            if (parsed == null || parsed !in 1..65535) return null
+            parsed
+        }
         return scheme to port
     }
 
@@ -156,12 +176,15 @@ class SitePermissionStore internal constructor(private val file: File) {
         }
         val authority = withoutScheme
             .substringBefore('/')
+            .substringBefore('\\')
             .substringBefore('?')
             .substringBefore('#')
             .substringAfterLast('@')
         val host = if (authority.startsWith("[")) {
             val closeIdx = authority.indexOf(']')
-            if (closeIdx >= 0) authority.substring(0, closeIdx + 1) else authority
+            if (closeIdx < 0) return ""
+            if (closeIdx + 1 < authority.length && authority[closeIdx + 1] != ':') return ""
+            authority.substring(0, closeIdx + 1)
         } else {
             authority.substringBefore(':')
         }
@@ -172,11 +195,13 @@ class SitePermissionStore internal constructor(private val file: File) {
         val cleanKey = originKey(origin)
         val cleanHost = extractHost(origin)
         val hasSchemePort = extractSchemePort(origin) != null
+        if (origin.contains("://") && !hasSchemePort) return
         val normType = permissionType.trim().lowercase()
         val changed = synchronized(lock) {
             val prev = _permissions.value
             val next = prev.filterNot {
                 val entryHasScheme = extractSchemePort(it.origin) != null
+                if (it.origin.contains("://") && !entryHasScheme) return@filterNot false
                 val matchesOrigin = if (hasSchemePort && entryHasScheme) {
                     originKey(it.origin) == cleanKey
                 } else {
@@ -199,10 +224,12 @@ class SitePermissionStore internal constructor(private val file: File) {
         val cleanKey = originKey(origin)
         val cleanHost = extractHost(origin)
         val hasSchemePort = extractSchemePort(origin) != null
+        if (origin.contains("://") && !hasSchemePort) return
         val changed = synchronized(lock) {
             val prev = _permissions.value
             val next = prev.filterNot {
                 val entryHasScheme = extractSchemePort(it.origin) != null
+                if (it.origin.contains("://") && !entryHasScheme) return@filterNot false
                 if (hasSchemePort && entryHasScheme) originKey(it.origin) == cleanKey else extractHost(it.origin) == cleanHost
             }
             if (next.size == prev.size) {
@@ -240,7 +267,11 @@ class SitePermissionStore internal constructor(private val file: File) {
                 if (origin.isBlank() || type.isBlank()) null
                 else SitePermission(origin, type, obj.optLong(KEY_GRANTED_AT, 0L))
             }
-        }.getOrDefault(emptyList())
+        }.getOrElse {
+            android.util.Log.w("ClearBrowser", "Discarding corrupt site permissions file", it)
+            runCatching { AtomicJsonFile.delete(file) }
+            emptyList()
+        }
     }
 
     private fun writeToDisk(entries: List<SitePermission>): Boolean {

@@ -186,6 +186,11 @@ class WebContainer(context: Context) : FrameLayout(context) {
                         return true
                     }
                 }
+                if (isPulling) return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (isPulling) return true
+                isPullCandidate = false
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 val pointerIndex = event.actionIndex
@@ -199,6 +204,7 @@ class WebContainer(context: Context) : FrameLayout(context) {
                         downY = event.getY(newIndex) - carriedDy
                     }
                 }
+                if (isPulling) return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 activePointerId = MotionEvent.INVALID_POINTER_ID

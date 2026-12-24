@@ -13,7 +13,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,7 +35,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.AddToHomeScreen
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
@@ -57,14 +55,17 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Tab
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -121,10 +122,10 @@ internal fun chromeItemLabel(item: ChromeItem): String = when (item) {
     ChromeItem.DOWNLOADS -> stringResource(R.string.menu_downloads)
     ChromeItem.EXTENSIONS -> stringResource(R.string.menu_extensions)
     ChromeItem.FIND_IN_PAGE -> stringResource(R.string.menu_find_in_page)
-    ChromeItem.ADD_TO_HOMESCREEN -> stringResource(R.string.chrome_item_homescreen_short)
     ChromeItem.SHARE -> stringResource(R.string.chrome_item_share_short)
     ChromeItem.COPY_LINK -> stringResource(R.string.menu_copy_link)
     ChromeItem.HIDE_CHROME -> stringResource(R.string.chrome_item_hide_short)
+    ChromeItem.CUSTOMIZE -> stringResource(R.string.chrome_item_customize_short)
     ChromeItem.SETTINGS -> stringResource(R.string.menu_settings)
 }
 
@@ -142,35 +143,74 @@ internal fun chromeItemIcon(item: ChromeItem): ImageVector = when (item) {
     ChromeItem.DOWNLOADS -> Icons.Rounded.Download
     ChromeItem.EXTENSIONS -> Icons.Rounded.Extension
     ChromeItem.FIND_IN_PAGE -> Icons.Rounded.Search
-    ChromeItem.ADD_TO_HOMESCREEN -> Icons.AutoMirrored.Rounded.AddToHomeScreen
     ChromeItem.SHARE -> Icons.Rounded.Share
     ChromeItem.COPY_LINK -> Icons.Rounded.ContentCopy
     ChromeItem.HIDE_CHROME -> Icons.Rounded.ExpandMore
+    ChromeItem.CUSTOMIZE -> Icons.Rounded.Tune
     ChromeItem.SETTINGS -> Icons.Rounded.Settings
+}
+
+private enum class DragZone {
+    BAR,
+    GRID,
+    LIST,
+    FOOTER,
 }
 
 private data class ActiveDrag(
     val item: ChromeItem,
-    val fromBar: Boolean,
+    val fromZone: DragZone,
     val pointerInRoot: Offset,
 )
 
 /**
- * Full-screen bottom-anchored drag-and-drop chrome bar customizer.
+ * Inserts [item] into [fullList] at the position corresponding to [visibleInsertIdx]
+ * inside [visibleWithoutItem], preserving the order of hidden (currently-on-bar) items.
+ */
+private fun insertRelativeToVisible(
+    fullList: List<ChromeItem>,
+    visibleWithoutItem: List<ChromeItem>,
+    item: ChromeItem,
+    visibleInsertIdx: Int,
+): List<ChromeItem> {
+    val result = fullList.filter { it != item }.toMutableList()
+    val clamped = visibleInsertIdx.coerceIn(0, visibleWithoutItem.size)
+    val fullInsertIdx = when {
+        visibleWithoutItem.isEmpty() -> result.size
+        clamped < visibleWithoutItem.size -> {
+            val anchor = visibleWithoutItem[clamped]
+            val idx = result.indexOf(anchor)
+            if (idx >= 0) idx else result.size
+        }
+        else -> {
+            val anchor = visibleWithoutItem.last()
+            val idx = result.indexOf(anchor)
+            if (idx >= 0) idx + 1 else result.size
+        }
+    }
+    result.add(fullInsertIdx.coerceIn(0, result.size), item)
+    return result
+}
+
+/**
+ * Full-screen bottom-anchored WYSIWYG drag-and-drop customizer for both the
+ * Chrome bar and the Quick menu (Grid pills, List rows, and Footer items).
  *
- * The live chrome bar preview sits at the bottom of the screen — matching where the
- * browser's real chrome lives — while overflow actions sit directly above it for
- * natural, short one-handed drags and zero empty void.
+ * Every item in every zone supports immediate dragging — zero long-press delay,
+ * zero wasted space, and instant visual feedback across zones.
  */
 @Composable
 fun ChromeCustomizerOverlay(
     chromeLayout: List<ChromeItem>,
+    quickMenuGridLayout: List<ChromeItem> = ChromeItem.DEFAULT_QUICK_MENU_GRID,
+    quickMenuListLayout: List<ChromeItem> = ChromeItem.DEFAULT_QUICK_MENU_LIST,
     chromeTheme: ChromeTheme,
     appTheme: AppTheme,
     compactChromeWidth: Boolean,
     swipeUpForMenu: Boolean = true,
     tabCount: Int,
     onLayoutChange: (List<ChromeItem>) -> Unit,
+    onQuickMenuLayoutsChange: (List<ChromeItem>, List<ChromeItem>) -> Unit = { _, _ -> },
     onCompactWidthChange: (Boolean) -> Unit,
     onReset: () -> Unit,
     onDismiss: () -> Unit,
@@ -184,171 +224,342 @@ fun ChromeCustomizerOverlay(
     val isDark = resolveIsDark(appTheme, isSystemInDarkTheme())
     val colorScheme = MaterialTheme.colorScheme
 
-    val sanitizedLayout = remember(chromeLayout) { ChromeItem.sanitizeLayout(chromeLayout) }
-    var draftLayout by remember { mutableStateOf<List<ChromeItem>?>(null) }
-    val activeLayout = draftLayout ?: sanitizedLayout
-    val currentLayout by rememberUpdatedState(activeLayout)
+    val sanitizedBar = remember(chromeLayout) { ChromeItem.sanitizeLayout(chromeLayout) }
+    val (sanitizedGrid, sanitizedList) = remember(quickMenuGridLayout, quickMenuListLayout) {
+        ChromeItem.sanitizeQuickMenuLayouts(quickMenuGridLayout, quickMenuListLayout)
+    }
+
+    var draftBarLayout by remember { mutableStateOf<List<ChromeItem>?>(null) }
+    val activeBar = draftBarLayout ?: sanitizedBar
+    val sections = remember(activeBar, sanitizedGrid, sanitizedList) {
+        ChromeItem.resolveQuickMenuSections(
+            barLayout = activeBar,
+            gridLayout = sanitizedGrid,
+            listLayout = sanitizedList,
+        )
+    }
+
+    val currentBar by rememberUpdatedState(activeBar)
+    val currentGrid by rememberUpdatedState(sanitizedGrid)
+    val currentList by rememberUpdatedState(sanitizedList)
+    val currentSections by rememberUpdatedState(sections)
     val currentOnLayoutChange by rememberUpdatedState(onLayoutChange)
-    val overflowItems = remember(activeLayout) { ChromeItem.overflowItems(activeLayout) }
+    val currentOnQuickMenuChange by rememberUpdatedState(onQuickMenuLayoutsChange)
+
+    val isModified = activeBar != ChromeItem.DEFAULT_LAYOUT ||
+        sanitizedGrid != ChromeItem.DEFAULT_QUICK_MENU_GRID ||
+        sanitizedList != ChromeItem.DEFAULT_QUICK_MENU_LIST
 
     var rootOriginInRoot by remember { mutableStateOf(Offset.Zero) }
     var barZoneBounds by remember { mutableStateOf(Rect.Zero) }
-    val slotBounds = remember { mutableStateMapOf<ChromeItem, Rect>() }
+    var gridZoneBounds by remember { mutableStateOf(Rect.Zero) }
+    var listZoneBounds by remember { mutableStateOf(Rect.Zero) }
+    var footerZoneBounds by remember { mutableStateOf(Rect.Zero) }
+
+    val barSlotBounds = remember { mutableStateMapOf<ChromeItem, Rect>() }
+    val gridSlotBounds = remember { mutableStateMapOf<ChromeItem, Rect>() }
+    val listSlotBounds = remember { mutableStateMapOf<ChromeItem, Rect>() }
 
     var activeDrag by remember { mutableStateOf<ActiveDrag?>(null) }
-    var hoverInsertIndex by remember { mutableIntStateOf(-1) }
-    var hoverSwapTarget by remember { mutableStateOf<ChromeItem?>(null) }
-    var isHoveringRemove by remember { mutableStateOf(false) }
+    var hoverZone by remember { mutableStateOf<DragZone?>(null) }
+    var hoverBarInsertIndex by remember { mutableIntStateOf(-1) }
+    var hoverBarSwapTarget by remember { mutableStateOf<ChromeItem?>(null) }
+    var hoverGridInsertIndex by remember { mutableIntStateOf(-1) }
+    var hoverListInsertIndex by remember { mutableIntStateOf(-1) }
     var showRequiredHint by remember { mutableStateOf(false) }
 
-    val barHitSlopPx = with(density) { 28.dp.toPx() }
+    val barHitSlopPx = with(density) { 20.dp.toPx() }
+    val menuHitSlopPx = with(density) { 10.dp.toPx() }
+    val gridRowThresholdPx = with(density) { 30.dp.toPx() }
 
-    fun isInsideBarZone(pointer: Offset): Boolean {
-        if (barZoneBounds == Rect.Zero) return false
-        return pointer.x >= barZoneBounds.left - barHitSlopPx &&
-            pointer.x <= barZoneBounds.right + barHitSlopPx &&
-            pointer.y >= barZoneBounds.top - barHitSlopPx &&
-            pointer.y <= barZoneBounds.bottom + barHitSlopPx
+    fun Rect.containsWithSlop(point: Offset, slop: Float): Boolean {
+        if (this == Rect.Zero) return false
+        return point.x >= left - slop &&
+            point.x <= right + slop &&
+            point.y >= top - slop &&
+            point.y <= bottom + slop
     }
 
-    fun isPastCenter(pointerX: Float, centerX: Float): Boolean =
+    fun isPastCenterX(pointerX: Float, centerX: Float): Boolean =
         if (isRtl) pointerX < centerX else pointerX > centerX
 
-    fun computeTargetIndex(pointerX: Float, layout: List<ChromeItem>): Int {
+    fun resolveHoverZone(pointer: Offset): DragZone? = when {
+        barZoneBounds.containsWithSlop(pointer, 0f) -> DragZone.BAR
+        gridZoneBounds.containsWithSlop(pointer, 0f) -> DragZone.GRID
+        listZoneBounds.containsWithSlop(pointer, 0f) -> DragZone.LIST
+        footerZoneBounds.containsWithSlop(pointer, 0f) -> DragZone.FOOTER
+        barZoneBounds.containsWithSlop(pointer, barHitSlopPx) -> DragZone.BAR
+        gridZoneBounds.containsWithSlop(pointer, menuHitSlopPx) -> DragZone.GRID
+        listZoneBounds.containsWithSlop(pointer, menuHitSlopPx) -> DragZone.LIST
+        footerZoneBounds.containsWithSlop(pointer, menuHitSlopPx) -> DragZone.FOOTER
+        else -> null
+    }
+
+    fun computeBarInsertIndex(pointerX: Float, layout: List<ChromeItem>): Int {
         var idx = 0
         for (slot in layout) {
-            val rect = slotBounds[slot] ?: continue
-            if (isPastCenter(pointerX, rect.center.x)) idx++
+            val rect = barSlotBounds[slot] ?: continue
+            if (isPastCenterX(pointerX, rect.center.x)) idx++
         }
         return idx.coerceIn(0, layout.size)
     }
 
-    fun computeSwapTarget(pointerX: Float, layout: List<ChromeItem>): ChromeItem? {
-        return layout
+    fun computeBarSwapTarget(pointerX: Float, layout: List<ChromeItem>): ChromeItem? =
+        layout
             .filter { !it.requiredInBar }
             .minByOrNull { slot ->
-                val rect = slotBounds[slot]
+                val rect = barSlotBounds[slot]
                 if (rect != null) abs(pointerX - rect.center.x) else Float.MAX_VALUE
             }
+
+    fun computeGridInsertIndex(pointer: Offset, items: List<ChromeItem>): Int {
+        var idx = 0
+        for (item in items) {
+            val rect = gridSlotBounds[item] ?: continue
+            val belowRow = pointer.y > rect.center.y + gridRowThresholdPx
+            val inRowPastCenter = abs(pointer.y - rect.center.y) <= gridRowThresholdPx &&
+                isPastCenterX(pointer.x, rect.center.x)
+            if (belowRow || inRowPastCenter) idx++
+        }
+        return idx.coerceIn(0, items.size)
+    }
+
+    fun computeListInsertIndex(pointerY: Float, items: List<ChromeItem>): Int {
+        var idx = 0
+        for (item in items) {
+            val rect = listSlotBounds[item] ?: continue
+            if (pointerY > rect.center.y) idx++
+        }
+        return idx.coerceIn(0, items.size)
+    }
+
+    fun clearHover() {
+        hoverZone = null
+        hoverBarInsertIndex = -1
+        hoverBarSwapTarget = null
+        hoverGridInsertIndex = -1
+        hoverListInsertIndex = -1
+        showRequiredHint = false
     }
 
     fun updateDragHover(drag: ActiveDrag) {
-        val layout = currentLayout
-        val inBar = isInsideBarZone(drag.pointerInRoot)
-        if (drag.fromBar) {
-            hoverInsertIndex = -1
-            hoverSwapTarget = null
-            if (inBar) {
-                isHoveringRemove = false
-                showRequiredHint = false
-                val currentIdx = layout.indexOf(drag.item)
-                if (currentIdx >= 0) {
-                    val others = layout.filter { it != drag.item }
-                    var targetIdx = 0
-                    for (other in others) {
-                        val rect = slotBounds[other] ?: continue
-                        if (isPastCenter(drag.pointerInRoot.x, rect.center.x)) targetIdx++
-                    }
-                    if (targetIdx != currentIdx) {
-                        val reordered = others.toMutableList().apply {
-                            add(targetIdx.coerceIn(0, size), drag.item)
+        val bar = currentBar
+        val visSections = currentSections
+        val targetZone = resolveHoverZone(drag.pointerInRoot)
+        val prevZone = hoverZone
+        val prevBarInsert = hoverBarInsertIndex
+        val prevBarSwap = hoverBarSwapTarget
+        val prevGridInsert = hoverGridInsertIndex
+        val prevListInsert = hoverListInsertIndex
+
+        hoverZone = targetZone
+        hoverBarInsertIndex = -1
+        hoverBarSwapTarget = null
+        hoverGridInsertIndex = -1
+        hoverListInsertIndex = -1
+        showRequiredHint = false
+
+        when (targetZone) {
+            DragZone.BAR -> {
+                if (drag.fromZone == DragZone.BAR) {
+                    val currentIdx = bar.indexOf(drag.item)
+                    if (currentIdx >= 0) {
+                        val others = bar.filter { it != drag.item }
+                        val targetIdx = computeBarInsertIndex(drag.pointerInRoot.x, others)
+                        if (targetIdx != currentIdx) {
+                            val reordered = others.toMutableList().apply {
+                                add(targetIdx.coerceIn(0, size), drag.item)
+                            }
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            draftBarLayout = reordered
                         }
-                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        draftLayout = reordered
                     }
-                }
-            } else {
-                if (drag.item.requiredInBar) {
-                    isHoveringRemove = false
-                    showRequiredHint = true
+                } else if (bar.size < ChromeItem.MAX_BAR_ITEMS) {
+                    val nextIdx = computeBarInsertIndex(drag.pointerInRoot.x, bar)
+                    hoverBarInsertIndex = nextIdx
+                    if (nextIdx != prevBarInsert || targetZone != prevZone) {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
                 } else {
-                    isHoveringRemove = true
-                    showRequiredHint = false
+                    val swap = computeBarSwapTarget(drag.pointerInRoot.x, bar)
+                    hoverBarSwapTarget = swap
+                    if (swap != prevBarSwap || targetZone != prevZone) {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
                 }
             }
-        } else {
-            isHoveringRemove = false
-            showRequiredHint = false
-            if (inBar) {
-                if (layout.size < ChromeItem.MAX_BAR_ITEMS) {
-                    hoverSwapTarget = null
-                    val nextIdx = computeTargetIndex(drag.pointerInRoot.x, layout)
-                    if (nextIdx != hoverInsertIndex) {
-                        hoverInsertIndex = nextIdx
-                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    }
+            DragZone.GRID -> {
+                if (drag.item.requiredInBar) {
+                    showRequiredHint = true
                 } else {
-                    hoverInsertIndex = -1
-                    val swap = computeSwapTarget(drag.pointerInRoot.x, layout)
-                    if (swap != hoverSwapTarget) {
-                        hoverSwapTarget = swap
+                    val others = visSections.grid.filter { it != drag.item }
+                    val nextIdx = computeGridInsertIndex(drag.pointerInRoot, others)
+                    hoverGridInsertIndex = nextIdx
+                    if (nextIdx != prevGridInsert || targetZone != prevZone) {
                         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     }
                 }
-            } else {
-                hoverInsertIndex = -1
-                hoverSwapTarget = null
+            }
+            DragZone.LIST -> {
+                if (drag.item.requiredInBar) {
+                    showRequiredHint = true
+                } else {
+                    val others = visSections.list.filter { it != drag.item }
+                    val nextIdx = computeListInsertIndex(drag.pointerInRoot.y, others)
+                    hoverListInsertIndex = nextIdx
+                    if (nextIdx != prevListInsert || targetZone != prevZone) {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
+                }
+            }
+            DragZone.FOOTER -> {
+                if (drag.item.requiredInBar) {
+                    showRequiredHint = true
+                } else if (targetZone != prevZone) {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
+            }
+            null -> {
+                if (drag.item.requiredInBar) {
+                    showRequiredHint = true
+                }
             }
         }
     }
 
     fun cancelDrag() {
-        draftLayout = null
+        draftBarLayout = null
         activeDrag = null
-        hoverInsertIndex = -1
-        hoverSwapTarget = null
-        isHoveringRemove = false
-        showRequiredHint = false
+        clearHover()
     }
 
     fun finishDrag() {
         val drag = activeDrag
         if (drag != null) {
-            val layout = currentLayout
-            if (drag.fromBar) {
-                if (isHoveringRemove && !drag.item.requiredInBar) {
-                    val next = layout.filter { it != drag.item }
-                    slotBounds.remove(drag.item)
-                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    currentOnLayoutChange(next)
-                } else if (draftLayout != null) {
-                    currentOnLayoutChange(layout)
+            val bar = currentBar
+            val grid = currentGrid
+            val list = currentList
+            val visSections = currentSections
+            val targetZone = resolveHoverZone(drag.pointerInRoot)
+
+            when {
+                drag.fromZone == DragZone.BAR && targetZone == DragZone.BAR -> {
+                    if (draftBarLayout != null) {
+                        currentOnLayoutChange(bar)
+                    }
                 }
-            } else if (isInsideBarZone(drag.pointerInRoot)) {
-                if (layout.size < ChromeItem.MAX_BAR_ITEMS && hoverInsertIndex >= 0) {
-                    val next = layout.toMutableList().apply {
-                        add(hoverInsertIndex.coerceIn(0, size), drag.item)
+                drag.fromZone == DragZone.BAR && targetZone != null && !drag.item.requiredInBar -> {
+                    val nextBar = bar.filter { it != drag.item }
+                    barSlotBounds.remove(drag.item)
+                    when (targetZone) {
+                        DragZone.GRID -> {
+                            val visOthers = visSections.grid.filter { it != drag.item }
+                            val insertIdx = computeGridInsertIndex(drag.pointerInRoot, visOthers)
+                            val nextGrid = insertRelativeToVisible(grid, visOthers, drag.item, insertIdx)
+                            val nextList = list.filter { it != drag.item }
+                            currentOnQuickMenuChange(nextGrid, nextList)
+                        }
+                        DragZone.LIST -> {
+                            val visOthers = visSections.list.filter { it != drag.item }
+                            val insertIdx = computeListInsertIndex(drag.pointerInRoot.y, visOthers)
+                            val nextList = insertRelativeToVisible(list, visOthers, drag.item, insertIdx)
+                            val nextGrid = grid.filter { it != drag.item }
+                            currentOnQuickMenuChange(nextGrid, nextList)
+                        }
+                        DragZone.FOOTER -> {
+                            if (drag.item in ChromeItem.DEFAULT_QUICK_MENU_FOOTER) {
+                                currentOnQuickMenuChange(
+                                    grid.filter { it != drag.item },
+                                    list.filter { it != drag.item },
+                                )
+                            }
+                        }
+                        DragZone.BAR -> Unit
                     }
                     view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    currentOnLayoutChange(next)
-                } else if (hoverSwapTarget != null) {
-                    val target = hoverSwapTarget!!
-                    val next = layout.map { if (it == target) drag.item else it }
-                    slotBounds.remove(target)
-                    view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    currentOnLayoutChange(next)
+                    currentOnLayoutChange(nextBar)
+                }
+                drag.fromZone != DragZone.BAR && targetZone == DragZone.BAR -> {
+                    if (bar.size < ChromeItem.MAX_BAR_ITEMS) {
+                        val insertIdx = computeBarInsertIndex(drag.pointerInRoot.x, bar)
+                        val nextBar = bar.toMutableList().apply {
+                            add(insertIdx.coerceIn(0, size), drag.item)
+                        }
+                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        currentOnLayoutChange(nextBar)
+                    } else {
+                        val swap = computeBarSwapTarget(drag.pointerInRoot.x, bar)
+                        if (swap != null) {
+                            val nextBar = bar.map { if (it == swap) drag.item else it }
+                            barSlotBounds.remove(swap)
+                            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            currentOnLayoutChange(nextBar)
+                        }
+                    }
+                }
+                drag.fromZone != DragZone.BAR && targetZone == DragZone.GRID -> {
+                    val visOthers = visSections.grid.filter { it != drag.item }
+                    val insertIdx = computeGridInsertIndex(drag.pointerInRoot, visOthers)
+                    val nextGrid = insertRelativeToVisible(grid, visOthers, drag.item, insertIdx)
+                    val nextList = list.filter { it != drag.item }
+                    if (nextGrid != grid || nextList != list) {
+                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        currentOnQuickMenuChange(nextGrid, nextList)
+                    }
+                }
+                drag.fromZone != DragZone.BAR && targetZone == DragZone.LIST -> {
+                    val visOthers = visSections.list.filter { it != drag.item }
+                    val insertIdx = computeListInsertIndex(drag.pointerInRoot.y, visOthers)
+                    val nextList = insertRelativeToVisible(list, visOthers, drag.item, insertIdx)
+                    val nextGrid = grid.filter { it != drag.item }
+                    if (nextGrid != grid || nextList != list) {
+                        view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        currentOnQuickMenuChange(nextGrid, nextList)
+                    }
+                }
+                drag.fromZone != DragZone.BAR && targetZone == DragZone.FOOTER -> {
+                    if (drag.item in ChromeItem.DEFAULT_QUICK_MENU_FOOTER) {
+                        val nextGrid = grid.filter { it != drag.item }
+                        val nextList = list.filter { it != drag.item }
+                        if (nextGrid != grid || nextList != list) {
+                            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                            currentOnQuickMenuChange(nextGrid, nextList)
+                        }
+                    }
                 }
             }
         }
         cancelDrag()
     }
 
-    fun quickAddFromTray(item: ChromeItem) {
-        val layout = currentLayout
-        if (item in layout || layout.size >= ChromeItem.MAX_BAR_ITEMS) return
-        val menuIdx = layout.indexOf(ChromeItem.MENU)
-        val insertAt = if (menuIdx >= 0) menuIdx else layout.size
-        val next = layout.toMutableList().apply { add(insertAt, item) }
+    fun quickRemoveFromBar(item: ChromeItem) {
+        if (item.requiredInBar) return
+        val next = currentBar.filter { it != item }
         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         currentOnLayoutChange(next)
     }
 
-    fun quickRemoveFromBar(item: ChromeItem) {
-        if (item.requiredInBar) return
-        val next = currentLayout.filter { it != item }
+    fun startDragFrom(item: ChromeItem, zone: DragZone, startInRoot: Offset) {
+        if (activeDrag != null) return
         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-        currentOnLayoutChange(next)
+        val drag = ActiveDrag(item = item, fromZone = zone, pointerInRoot = startInRoot)
+        activeDrag = drag
+        updateDragHover(drag)
     }
+
+    fun updateDragDelta(item: ChromeItem, fromZone: DragZone, delta: Offset) {
+        val current = activeDrag ?: return
+        if (current.item != item || current.fromZone != fromZone) return
+        val next = current.copy(pointerInRoot = current.pointerInRoot + delta)
+        activeDrag = next
+        updateDragHover(next)
+    }
+
+    val isHoveringRemoveFromBar = activeDrag != null &&
+        activeDrag?.fromZone == DragZone.BAR &&
+        activeDrag?.item?.requiredInBar == false &&
+        hoverZone != null &&
+        hoverZone != DragZone.BAR
 
     Surface(
         modifier = modifier
@@ -364,13 +575,13 @@ fun ChromeCustomizerOverlay(
                     .fillMaxSize()
                     .statusBarsPadding()
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp),
+                    .padding(horizontal = 16.dp),
             ) {
-                // Header
+                // Compact Header
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 12.dp, bottom = 4.dp),
+                        .padding(top = 8.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
@@ -378,19 +589,24 @@ fun ChromeCustomizerOverlay(
                         text = stringResource(R.string.customizer_title),
                         style = MaterialTheme.typography.headlineSmall,
                         color = colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         TextButton(
                             onClick = {
                                 cancelDrag()
-                                slotBounds.clear()
+                                barSlotBounds.clear()
+                                gridSlotBounds.clear()
+                                listSlotBounds.clear()
                                 view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                                 onReset()
                             },
-                            enabled = activeLayout != ChromeItem.DEFAULT_LAYOUT,
+                            enabled = isModified,
                         ) {
                             Text(stringResource(R.string.customizer_reset))
                         }
@@ -404,29 +620,74 @@ fun ChromeCustomizerOverlay(
                     text = stringResource(R.string.customizer_subtitle),
                     style = MaterialTheme.typography.bodySmall,
                     color = colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 14.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(bottom = 10.dp),
                 )
 
-                // Overflow Tray Section ("In three-dots menu") — anchored directly above the bar dock
-                // for effortless short thumb drags and balanced vertical composition.
-                val trayBorderColor by animateColorAsState(
-                    targetValue = if (isHoveringRemove) {
-                        colorScheme.error
-                    } else {
-                        colorScheme.outlineVariant.copy(alpha = 0.35f)
+                // Live Quick Menu Preview Card (Grid + List + Footer), anchored directly above the bar dock
+                val totalMenuCount = sections.grid.size + sections.list.size + sections.footer.size
+                val isGridHighlighted = activeDrag != null &&
+                    !activeDrag!!.item.requiredInBar &&
+                    hoverZone == DragZone.GRID
+                val isListHighlighted = activeDrag != null &&
+                    !activeDrag!!.item.requiredInBar &&
+                    hoverZone == DragZone.LIST
+                val isFooterEligible = activeDrag != null &&
+                    activeDrag!!.item in ChromeItem.DEFAULT_QUICK_MENU_FOOTER
+                val isFooterHighlighted = isFooterEligible && hoverZone == DragZone.FOOTER
+
+                val gridBorderColor by animateColorAsState(
+                    targetValue = when {
+                        isGridHighlighted && activeDrag?.fromZone == DragZone.BAR -> colorScheme.error
+                        isGridHighlighted -> colorScheme.primary
+                        else -> Color.Transparent
                     },
-                    label = "customizer-tray-border",
+                    label = "customizer-grid-border",
                 )
-                val trayBgColor by animateColorAsState(
-                    targetValue = if (isHoveringRemove) {
-                        colorScheme.errorContainer.copy(alpha = 0.32f)
-                    } else {
-                        colorScheme.surfaceContainerLow
+                val gridBgColor by animateColorAsState(
+                    targetValue = when {
+                        isGridHighlighted && activeDrag?.fromZone == DragZone.BAR ->
+                            colorScheme.errorContainer.copy(alpha = 0.25f)
+                        isGridHighlighted -> colorScheme.primaryContainer.copy(alpha = 0.28f)
+                        else -> Color.Transparent
                     },
-                    label = "customizer-tray-bg",
+                    label = "customizer-grid-bg",
+                )
+                val listBorderColor by animateColorAsState(
+                    targetValue = when {
+                        isListHighlighted && activeDrag?.fromZone == DragZone.BAR -> colorScheme.error
+                        isListHighlighted -> colorScheme.primary
+                        else -> Color.Transparent
+                    },
+                    label = "customizer-list-border",
+                )
+                val listBgColor by animateColorAsState(
+                    targetValue = when {
+                        isListHighlighted && activeDrag?.fromZone == DragZone.BAR ->
+                            colorScheme.errorContainer.copy(alpha = 0.25f)
+                        isListHighlighted -> colorScheme.primaryContainer.copy(alpha = 0.28f)
+                        else -> Color.Transparent
+                    },
+                    label = "customizer-list-bg",
+                )
+                val footerBgColor by animateColorAsState(
+                    targetValue = if (isFooterHighlighted) {
+                        colorScheme.primaryContainer.copy(alpha = 0.35f)
+                    } else {
+                        Color.Transparent
+                    },
+                    label = "customizer-footer-bg",
                 )
 
-                val trayRows = remember(overflowItems) { overflowItems.chunked(3) }
+                val menuBorderColor by animateColorAsState(
+                    targetValue = when {
+                        isHoveringRemoveFromBar -> colorScheme.error.copy(alpha = 0.85f)
+                        else -> colorScheme.outlineVariant.copy(alpha = 0.42f)
+                    },
+                    label = "customizer-menu-border",
+                )
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -437,7 +698,7 @@ fun ChromeCustomizerOverlay(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(bottom = 8.dp),
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -447,91 +708,299 @@ fun ChromeCustomizerOverlay(
                                 color = colorScheme.onSurface,
                             )
                             Text(
-                                text = "${overflowItems.size}",
+                                text = "$totalMenuCount",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = colorScheme.onSurfaceVariant,
                             )
                         }
+
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(22.dp))
-                                .background(trayBgColor)
+                                .background(colorScheme.surfaceContainerLow)
                                 .border(
-                                    width = if (isHoveringRemove) 2.dp else 1.dp,
-                                    color = trayBorderColor,
+                                    width = if (isHoveringRemoveFromBar) 1.5.dp else 1.dp,
+                                    color = menuBorderColor,
                                     shape = RoundedCornerShape(22.dp),
                                 )
                                 .verticalScroll(rememberScrollState(), enabled = activeDrag == null)
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
                         ) {
-                        AnimatedVisibility(visible = isHoveringRemove) {
-                            Box(
+                            // 1. QUICK MENU GRID ZONE
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(colorScheme.errorContainer)
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center,
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(gridBgColor)
+                                    .border(
+                                        width = if (isGridHighlighted) 1.5.dp else 0.dp,
+                                        color = gridBorderColor,
+                                        shape = RoundedCornerShape(16.dp),
+                                    )
+                                    .onGloballyPositioned { gridZoneBounds = it.boundsInRoot() }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
                             ) {
-                                Text(
-                                    text = stringResource(R.string.customizer_drop_to_remove),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = colorScheme.onErrorContainer,
+                                ZoneSectionLabel(
+                                    title = stringResource(R.string.customizer_grid_label),
+                                    count = sections.grid.size,
+                                    highlighted = isGridHighlighted,
+                                    isRemove = isGridHighlighted && activeDrag?.fromZone == DragZone.BAR,
                                 )
-                            }
-                        }
+                                Spacer(modifier = Modifier.height(6.dp))
 
-                        trayRows.forEach { rowItems ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                rowItems.forEach { item ->
-                                    key(item) {
-                                        val isDraggingThis = activeDrag?.item == item && activeDrag?.fromBar == false
-                                        TrayItemTile(
-                                            item = item,
-                                            isDragging = isDraggingThis,
-                                            canQuickAdd = activeLayout.size < ChromeItem.MAX_BAR_ITEMS && activeDrag == null,
-                                            onQuickAdd = { quickAddFromTray(item) },
-                                            onStartDrag = { startInRoot ->
-                                                if (activeDrag != null) return@TrayItemTile
-                                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                                                val drag = ActiveDrag(item = item, fromBar = false, pointerInRoot = startInRoot)
-                                                activeDrag = drag
-                                                updateDragHover(drag)
-                                            },
-                                            onDragDelta = { delta ->
-                                                val current = activeDrag ?: return@TrayItemTile
-                                                if (current.item != item) return@TrayItemTile
-                                                val next = current.copy(pointerInRoot = current.pointerInRoot + delta)
-                                                activeDrag = next
-                                                updateDragHover(next)
-                                            },
-                                            onEndDrag = { if (activeDrag?.item == item) finishDrag() },
-                                            onCancelDrag = { if (activeDrag?.item == item) cancelDrag() },
-                                            modifier = Modifier.weight(1f),
-                                        )
+                                if (sections.grid.isEmpty()) {
+                                    EmptyZonePlaceholder(
+                                        text = stringResource(R.string.customizer_empty_grid),
+                                        highlighted = isGridHighlighted,
+                                        modifier = Modifier.height(52.dp),
+                                    )
+                                } else {
+                                    val gridRows = remember(sections.grid) { sections.grid.chunked(4) }
+                                    val gridWithoutDragged = remember(sections.grid, activeDrag) {
+                                        if (activeDrag?.fromZone == DragZone.GRID) {
+                                            sections.grid.filter { it != activeDrag?.item }
+                                        } else {
+                                            sections.grid
+                                        }
+                                    }
+                                    val insertAnchorIdx = if (isGridHighlighted) hoverGridInsertIndex else -1
+
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        gridRows.forEach { rowItems ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                verticalAlignment = Alignment.Top,
+                                            ) {
+                                                rowItems.forEach { item ->
+                                                    val isBeingDragged = activeDrag?.item == item && activeDrag?.fromZone == DragZone.GRID
+                                                    val effectiveIdx = if (isBeingDragged) -1 else gridWithoutDragged.indexOf(item)
+                                                    val showInsertBefore = insertAnchorIdx >= 0 && effectiveIdx == insertAnchorIdx
+                                                    val showInsertAfter = insertAnchorIdx >= 0 &&
+                                                        effectiveIdx == gridWithoutDragged.lastIndex &&
+                                                        insertAnchorIdx == gridWithoutDragged.size
+
+                                                    key(item) {
+                                                        DisposableEffect(item) {
+                                                            onDispose { gridSlotBounds.remove(item) }
+                                                        }
+                                                        Box(
+                                                            modifier = Modifier.weight(1f),
+                                                            contentAlignment = Alignment.TopCenter,
+                                                        ) {
+                                                            if (showInsertBefore) {
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .align(Alignment.CenterStart)
+                                                                        .width(3.dp)
+                                                                        .height(36.dp)
+                                                                        .clip(CircleShape)
+                                                                        .background(colorScheme.primary),
+                                                                )
+                                                            }
+                                                            GridItemPill(
+                                                                item = item,
+                                                                isDragging = isBeingDragged,
+                                                                isDark = isDark,
+                                                                chromeTheme = chromeTheme,
+                                                                onPositioned = { gridSlotBounds[item] = it },
+                                                                onStartDrag = { start -> startDragFrom(item, DragZone.GRID, start) },
+                                                                onDragDelta = { delta -> updateDragDelta(item, DragZone.GRID, delta) },
+                                                                onEndDrag = {
+                                                                    if (activeDrag?.item == item && activeDrag?.fromZone == DragZone.GRID) {
+                                                                        finishDrag()
+                                                                    }
+                                                                },
+                                                                onCancelDrag = {
+                                                                    if (activeDrag?.item == item && activeDrag?.fromZone == DragZone.GRID) {
+                                                                        cancelDrag()
+                                                                    }
+                                                                },
+                                                            )
+                                                            if (showInsertAfter) {
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .align(Alignment.CenterEnd)
+                                                                        .width(3.dp)
+                                                                        .height(36.dp)
+                                                                        .clip(CircleShape)
+                                                                        .background(colorScheme.primary),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                repeat(4 - rowItems.size) {
+                                                    Spacer(modifier = Modifier.weight(1f))
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                                repeat(3 - rowItems.size) {
-                                    Spacer(modifier = Modifier.weight(1f))
+                            }
+
+                            HorizontalDivider(
+                                color = colorScheme.outlineVariant.copy(alpha = 0.35f),
+                                thickness = 0.7.dp,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+
+                            // 2. QUICK MENU LIST ZONE
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(listBgColor)
+                                    .border(
+                                        width = if (isListHighlighted) 1.5.dp else 0.dp,
+                                        color = listBorderColor,
+                                        shape = RoundedCornerShape(16.dp),
+                                    )
+                                    .onGloballyPositioned { listZoneBounds = it.boundsInRoot() }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                            ) {
+                                ZoneSectionLabel(
+                                    title = stringResource(R.string.customizer_list_label),
+                                    count = sections.list.size,
+                                    highlighted = isListHighlighted,
+                                    isRemove = isListHighlighted && activeDrag?.fromZone == DragZone.BAR,
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+
+                                if (sections.list.isEmpty()) {
+                                    EmptyZonePlaceholder(
+                                        text = stringResource(R.string.customizer_empty_list),
+                                        highlighted = isListHighlighted,
+                                        modifier = Modifier.height(42.dp),
+                                    )
+                                } else {
+                                    val listWithoutDragged = remember(sections.list, activeDrag) {
+                                        if (activeDrag?.fromZone == DragZone.LIST) {
+                                            sections.list.filter { it != activeDrag?.item }
+                                        } else {
+                                            sections.list
+                                        }
+                                    }
+                                    val insertAnchorIdx = if (isListHighlighted) hoverListInsertIndex else -1
+
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        sections.list.forEach { item ->
+                                            val isBeingDragged = activeDrag?.item == item && activeDrag?.fromZone == DragZone.LIST
+                                            val effectiveIdx = if (isBeingDragged) -1 else listWithoutDragged.indexOf(item)
+                                            if (insertAnchorIdx >= 0 && effectiveIdx == insertAnchorIdx) {
+                                                ListInsertIndicator()
+                                            }
+                                            key(item) {
+                                                DisposableEffect(item) {
+                                                    onDispose { listSlotBounds.remove(item) }
+                                                }
+                                                ListItemRow(
+                                                    item = item,
+                                                    isDragging = isBeingDragged,
+                                                    onPositioned = { listSlotBounds[item] = it },
+                                                    onStartDrag = { start -> startDragFrom(item, DragZone.LIST, start) },
+                                                    onDragDelta = { delta -> updateDragDelta(item, DragZone.LIST, delta) },
+                                                    onEndDrag = {
+                                                        if (activeDrag?.item == item && activeDrag?.fromZone == DragZone.LIST) {
+                                                            finishDrag()
+                                                        }
+                                                    },
+                                                    onCancelDrag = {
+                                                        if (activeDrag?.item == item && activeDrag?.fromZone == DragZone.LIST) {
+                                                            cancelDrag()
+                                                        }
+                                                    },
+                                                )
+                                            }
+                                        }
+                                        if (insertAnchorIdx >= 0 && insertAnchorIdx == listWithoutDragged.size) {
+                                            ListInsertIndicator()
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 3. QUICK MENU FOOTER ZONE (Hide bar / Customize / Settings)
+                            val showFooterZone = sections.footer.isNotEmpty() || isFooterEligible
+                            AnimatedVisibility(visible = showFooterZone) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    HorizontalDivider(
+                                        color = colorScheme.outlineVariant.copy(alpha = 0.35f),
+                                        thickness = 0.7.dp,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(footerBgColor)
+                                            .border(
+                                                width = if (isFooterHighlighted) 1.5.dp else 0.dp,
+                                                color = if (isFooterHighlighted) colorScheme.primary else Color.Transparent,
+                                                shape = RoundedCornerShape(14.dp),
+                                            )
+                                            .onGloballyPositioned { footerZoneBounds = it.boundsInRoot() }
+                                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        if (sections.footer.isEmpty()) {
+                                            Text(
+                                                text = stringResource(R.string.customizer_footer_label),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isFooterHighlighted) colorScheme.primary else colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                            )
+                                        } else {
+                                            sections.footer.forEach { item ->
+                                                key(item) {
+                                                    FooterItemPill(
+                                                        item = item,
+                                                        isDragging = activeDrag?.item == item && activeDrag?.fromZone == DragZone.FOOTER,
+                                                        onStartDrag = { start -> startDragFrom(item, DragZone.FOOTER, start) },
+                                                        onDragDelta = { delta -> updateDragDelta(item, DragZone.FOOTER, delta) },
+                                                        onEndDrag = {
+                                                            if (activeDrag?.item == item && activeDrag?.fromZone == DragZone.FOOTER) {
+                                                                finishDrag()
+                                                            }
+                                                        },
+                                                        onCancelDrag = {
+                                                            if (activeDrag?.item == item && activeDrag?.fromZone == DragZone.FOOTER) {
+                                                                cancelDrag()
+                                                            }
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (!showFooterZone) {
+                                // Clear stale bounds when footer zone is hidden
+                                DisposableEffect(Unit) {
+                                    footerZoneBounds = Rect.Zero
+                                    onDispose { }
                                 }
                             }
                         }
-                    }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
-                // Bottom Live Chrome Bar Dock (anchored right where the real bar lives)
+                // Bottom Live Chrome Bar Dock
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 8.dp),
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -539,7 +1008,7 @@ fun ChromeCustomizerOverlay(
                         Text(
                             text = stringResource(
                                 R.string.customizer_bar_label,
-                                currentLayout.size,
+                                currentBar.size,
                                 ChromeItem.MAX_BAR_ITEMS,
                             ),
                             style = MaterialTheme.typography.titleSmall,
@@ -547,8 +1016,8 @@ fun ChromeCustomizerOverlay(
                         )
                         val statusHint = when {
                             showRequiredHint -> stringResource(R.string.customizer_required_hint)
-                            hoverSwapTarget != null -> stringResource(R.string.customizer_bar_full_swap)
-                            isHoveringRemove -> stringResource(R.string.customizer_drop_to_remove)
+                            hoverBarSwapTarget != null -> stringResource(R.string.customizer_bar_full_swap)
+                            isHoveringRemoveFromBar -> stringResource(R.string.customizer_drop_to_remove)
                             swipeUpForMenu -> stringResource(R.string.customizer_required_swipe_hint)
                             else -> null
                         }
@@ -556,7 +1025,7 @@ fun ChromeCustomizerOverlay(
                             Text(
                                 text = statusHint,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (isHoveringRemove) colorScheme.error else colorScheme.primary,
+                                color = if (isHoveringRemoveFromBar) colorScheme.error else colorScheme.primary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -588,9 +1057,9 @@ fun ChromeCustomizerOverlay(
                 }
 
                 val isBarHighlighted = activeDrag != null && (
-                    hoverInsertIndex >= 0 ||
-                        hoverSwapTarget != null ||
-                        (activeDrag?.fromBar == true && !isHoveringRemove)
+                    hoverBarInsertIndex >= 0 ||
+                        hoverBarSwapTarget != null ||
+                        (activeDrag?.fromZone == DragZone.BAR && hoverZone == DragZone.BAR)
                     )
                 val containerBorderColor by animateColorAsState(
                     targetValue = if (isBarHighlighted) {
@@ -604,7 +1073,7 @@ fun ChromeCustomizerOverlay(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 12.dp)
+                        .padding(bottom = 10.dp)
                         .clip(RoundedCornerShape(24.dp))
                         .background(colorScheme.surfaceContainerLow)
                         .border(
@@ -612,45 +1081,36 @@ fun ChromeCustomizerOverlay(
                             color = containerBorderColor,
                             shape = RoundedCornerShape(24.dp),
                         )
-                        .padding(horizontal = 12.dp, vertical = 18.dp)
+                        .padding(horizontal = 12.dp, vertical = 14.dp)
                         .onGloballyPositioned { coords ->
                             barZoneBounds = coords.boundsInRoot()
                         },
                     contentAlignment = Alignment.Center,
                 ) {
                     LiveBarPreview(
-                        layout = activeLayout,
+                        layout = activeBar,
                         chromeTheme = chromeTheme,
                         isDark = isDark,
                         compactChromeWidth = compactChromeWidth,
                         tabCount = tabCount,
                         activeDrag = activeDrag,
-                        hoverInsertIndex = hoverInsertIndex,
-                        hoverSwapTarget = hoverSwapTarget,
-                        onSlotPositioned = { item, rect -> slotBounds[item] = rect },
+                        hoverInsertIndex = hoverBarInsertIndex,
+                        hoverSwapTarget = hoverBarSwapTarget,
+                        onSlotPositioned = { item, rect -> barSlotBounds[item] = rect },
                         onStartDrag = { item, startInRoot ->
-                            if (activeDrag != null) return@LiveBarPreview
-                            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                            val drag = ActiveDrag(item = item, fromBar = true, pointerInRoot = startInRoot)
-                            activeDrag = drag
-                            updateDragHover(drag)
+                            startDragFrom(item, DragZone.BAR, startInRoot)
                         },
                         onDragDelta = { item, delta ->
-                            activeDrag?.let { current ->
-                                if (!current.fromBar || current.item != item) return@let
-                                val next = current.copy(pointerInRoot = current.pointerInRoot + delta)
-                                activeDrag = next
-                                updateDragHover(next)
-                            }
+                            updateDragDelta(item, DragZone.BAR, delta)
                         },
                         onEndDrag = { item ->
-                            if (activeDrag?.fromBar == true && activeDrag?.item == item) finishDrag()
+                            if (activeDrag?.fromZone == DragZone.BAR && activeDrag?.item == item) finishDrag()
                         },
                         onCancelDrag = { item ->
-                            if (activeDrag?.fromBar == true && activeDrag?.item == item) cancelDrag()
+                            if (activeDrag?.fromZone == DragZone.BAR && activeDrag?.item == item) cancelDrag()
                         },
                         onQuickRemove = {
-                            slotBounds.remove(it)
+                            barSlotBounds.remove(it)
                             quickRemoveFromBar(it)
                         },
                         swipeUpForMenu = swipeUpForMenu,
@@ -658,9 +1118,9 @@ fun ChromeCustomizerOverlay(
                 }
             }
 
-            // Floating elevated drag ghost following the pointer across the entire screen
+            // Floating elevated drag ghost following the pointer across all zones
             activeDrag?.let { drag ->
-                val ghostWidthPx = with(density) { 126.dp.toPx() }
+                val ghostWidthPx = with(density) { 128.dp.toPx() }
                 val ghostHeightPx = with(density) { 46.dp.toPx() }
                 val localOffset = drag.pointerInRoot - rootOriginInRoot
                 val ghostX = (localOffset.x - ghostWidthPx * 0.5f).roundToInt()
@@ -675,14 +1135,14 @@ fun ChromeCustomizerOverlay(
                         }
                         .shadow(14.dp, CircleShape),
                     shape = CircleShape,
-                    color = if (isHoveringRemove) {
+                    color = if (isHoveringRemoveFromBar) {
                         colorScheme.errorContainer
                     } else {
                         colorScheme.primaryContainer
                     },
                     border = BorderStroke(
                         1.5.dp,
-                        if (isHoveringRemove) colorScheme.error else colorScheme.primary,
+                        if (isHoveringRemoveFromBar) colorScheme.error else colorScheme.primary,
                     ),
                 ) {
                     Row(
@@ -693,13 +1153,13 @@ fun ChromeCustomizerOverlay(
                         Icon(
                             imageVector = chromeItemIcon(drag.item),
                             contentDescription = null,
-                            tint = if (isHoveringRemove) colorScheme.onErrorContainer else colorScheme.onPrimaryContainer,
+                            tint = if (isHoveringRemoveFromBar) colorScheme.onErrorContainer else colorScheme.onPrimaryContainer,
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
                             text = chromeItemLabel(drag.item),
                             style = MaterialTheme.typography.labelLarge,
-                            color = if (isHoveringRemove) colorScheme.onErrorContainer else colorScheme.onPrimaryContainer,
+                            color = if (isHoveringRemoveFromBar) colorScheme.onErrorContainer else colorScheme.onPrimaryContainer,
                             maxLines = 1,
                         )
                     }
@@ -707,6 +1167,311 @@ fun ChromeCustomizerOverlay(
             }
         }
     }
+}
+
+@Composable
+private fun ZoneSectionLabel(
+    title: String,
+    count: Int,
+    highlighted: Boolean,
+    isRemove: Boolean,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title.uppercase(),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.6.sp,
+                fontSize = 10.5.sp,
+            ),
+            color = when {
+                isRemove -> colorScheme.error
+                highlighted -> colorScheme.primary
+                else -> colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+            },
+        )
+        Text(
+            text = "$count",
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+            color = when {
+                isRemove -> colorScheme.error
+                highlighted -> colorScheme.primary
+                else -> colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+            },
+        )
+    }
+}
+
+@Composable
+private fun EmptyZonePlaceholder(
+    text: String,
+    highlighted: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(
+                if (highlighted) {
+                    colorScheme.primary.copy(alpha = 0.10f)
+                } else {
+                    colorScheme.surfaceContainerHigh.copy(alpha = 0.55f)
+                },
+            )
+            .border(
+                width = 1.dp,
+                color = if (highlighted) colorScheme.primary else colorScheme.outlineVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(12.dp),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (highlighted) colorScheme.primary else colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun GridItemPill(
+    item: ChromeItem,
+    isDragging: Boolean,
+    isDark: Boolean,
+    chromeTheme: ChromeTheme,
+    onPositioned: (Rect) -> Unit,
+    onStartDrag: (Offset) -> Unit,
+    onDragDelta: (Offset) -> Unit,
+    onEndDrag: () -> Unit,
+    onCancelDrag: () -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val pillAlpha by animateFloatAsState(
+        targetValue = if (isDragging) 0.25f else 1f,
+        label = "grid-pill-alpha",
+    )
+    val pillBg = when (chromeTheme) {
+        ChromeTheme.LIQUID_GLASS, ChromeTheme.CLEAR, ChromeTheme.ACRYLIC ->
+            if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.06f)
+        ChromeTheme.MATERIAL -> colorScheme.surfaceContainerHighest
+    }
+    var originInRoot by remember { mutableStateOf(Offset.Zero) }
+    val currentOnStartDrag by rememberUpdatedState(onStartDrag)
+    val currentOnDragDelta by rememberUpdatedState(onDragDelta)
+    val currentOnEndDrag by rememberUpdatedState(onEndDrag)
+    val currentOnCancelDrag by rememberUpdatedState(onCancelDrag)
+
+    Column(
+        modifier = Modifier
+            .alpha(pillAlpha)
+            .onGloballyPositioned { coords ->
+                originInRoot = coords.positionInRoot()
+                onPositioned(coords.boundsInRoot())
+            }
+            .pointerInput(item) {
+                detectDragGestures(
+                    onDragStart = { startOffset ->
+                        currentOnStartDrag(originInRoot + startOffset)
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        currentOnDragDelta(dragAmount)
+                    },
+                    onDragEnd = { currentOnEndDrag() },
+                    onDragCancel = { currentOnCancelDrag() },
+                )
+            }
+            .padding(horizontal = 2.dp, vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(CircleShape)
+                .background(pillBg)
+                .border(
+                    0.8.dp,
+                    if (isDark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.09f),
+                    CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = chromeItemIcon(item),
+                contentDescription = chromeItemLabel(item),
+                tint = colorScheme.onSurface,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = chromeItemLabel(item),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.sp,
+                lineHeight = 12.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun ListItemRow(
+    item: ChromeItem,
+    isDragging: Boolean,
+    onPositioned: (Rect) -> Unit,
+    onStartDrag: (Offset) -> Unit,
+    onDragDelta: (Offset) -> Unit,
+    onEndDrag: () -> Unit,
+    onCancelDrag: () -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val rowAlpha by animateFloatAsState(
+        targetValue = if (isDragging) 0.25f else 1f,
+        label = "list-row-alpha",
+    )
+    var originInRoot by remember { mutableStateOf(Offset.Zero) }
+    val currentOnStartDrag by rememberUpdatedState(onStartDrag)
+    val currentOnDragDelta by rememberUpdatedState(onDragDelta)
+    val currentOnEndDrag by rememberUpdatedState(onEndDrag)
+    val currentOnCancelDrag by rememberUpdatedState(onCancelDrag)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(38.dp)
+            .alpha(rowAlpha)
+            .clip(RoundedCornerShape(10.dp))
+            .background(colorScheme.surfaceContainerHigh.copy(alpha = 0.65f))
+            .onGloballyPositioned { coords ->
+                originInRoot = coords.positionInRoot()
+                onPositioned(coords.boundsInRoot())
+            }
+            .pointerInput(item) {
+                detectDragGestures(
+                    onDragStart = { startOffset ->
+                        currentOnStartDrag(originInRoot + startOffset)
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        currentOnDragDelta(dragAmount)
+                    },
+                    onDragEnd = { currentOnEndDrag() },
+                    onDragCancel = { currentOnCancelDrag() },
+                )
+            }
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            imageVector = chromeItemIcon(item),
+            contentDescription = null,
+            tint = colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = chromeItemLabel(item),
+            style = MaterialTheme.typography.bodyMedium,
+            color = colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Icon(
+            imageVector = Icons.Rounded.DragIndicator,
+            contentDescription = null,
+            tint = colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun FooterItemPill(
+    item: ChromeItem,
+    isDragging: Boolean,
+    onStartDrag: (Offset) -> Unit,
+    onDragDelta: (Offset) -> Unit,
+    onEndDrag: () -> Unit,
+    onCancelDrag: () -> Unit,
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val pillAlpha by animateFloatAsState(
+        targetValue = if (isDragging) 0.25f else 1f,
+        label = "footer-pill-alpha",
+    )
+    var originInRoot by remember { mutableStateOf(Offset.Zero) }
+    val currentOnStartDrag by rememberUpdatedState(onStartDrag)
+    val currentOnDragDelta by rememberUpdatedState(onDragDelta)
+    val currentOnEndDrag by rememberUpdatedState(onEndDrag)
+    val currentOnCancelDrag by rememberUpdatedState(onCancelDrag)
+
+    Row(
+        modifier = Modifier
+            .alpha(pillAlpha)
+            .clip(CircleShape)
+            .background(colorScheme.surfaceContainerHigh)
+            .border(0.8.dp, colorScheme.outlineVariant.copy(alpha = 0.35f), CircleShape)
+            .onGloballyPositioned { coords ->
+                originInRoot = coords.positionInRoot()
+            }
+            .pointerInput(item) {
+                detectDragGestures(
+                    onDragStart = { startOffset ->
+                        currentOnStartDrag(originInRoot + startOffset)
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        currentOnDragDelta(dragAmount)
+                    },
+                    onDragEnd = { currentOnEndDrag() },
+                    onDragCancel = { currentOnCancelDrag() },
+                )
+            }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = chromeItemIcon(item),
+            contentDescription = null,
+            tint = colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = chromeItemLabel(item),
+            style = MaterialTheme.typography.labelMedium,
+            color = colorScheme.onSurface,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun ListInsertIndicator() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp)
+            .height(3.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.primary),
+    )
 }
 
 @Composable
@@ -811,7 +1576,7 @@ private fun LiveBarPreview(
                 }
 
                 key(item) {
-                    val isBeingDragged = activeDrag?.item == item && activeDrag.fromBar
+                    val isBeingDragged = activeDrag?.item == item && activeDrag.fromZone == DragZone.BAR
                     val isSwapTarget = hoverSwapTarget == item
                     val slotAlpha by animateFloatAsState(
                         targetValue = if (isBeingDragged) 0.25f else 1f,
@@ -878,8 +1643,6 @@ private fun LiveBarPreview(
                             )
                         }
                     } else {
-                        // Outer unclipped slot lets the remove badge sit cleanly on the corner
-                        // without overlapping the glyph or getting clipped by CircleShape.
                         Box(
                             modifier = Modifier
                                 .size(buttonSize)
@@ -958,7 +1721,7 @@ private fun LiveBarPreview(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
                                         .offset(x = 4.dp, y = (-4).dp)
-                                        .size(22.dp)
+                                        .size(24.dp)
                                         .clickable { onQuickRemove(item) },
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -1000,83 +1763,4 @@ private fun InsertSlotIndicator() {
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.primary),
     )
-}
-
-@Composable
-private fun TrayItemTile(
-    item: ChromeItem,
-    isDragging: Boolean,
-    canQuickAdd: Boolean,
-    onQuickAdd: () -> Unit,
-    onStartDrag: (Offset) -> Unit,
-    onDragDelta: (Offset) -> Unit,
-    onEndDrag: () -> Unit,
-    onCancelDrag: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colorScheme = MaterialTheme.colorScheme
-    val tileAlpha by animateFloatAsState(
-        targetValue = when {
-            isDragging -> 0.25f
-            !canQuickAdd -> 0.68f
-            else -> 1f
-        },
-        label = "tray-tile-alpha",
-    )
-    var tileOrigin by remember { mutableStateOf(Offset.Zero) }
-    val currentOnStartDrag by rememberUpdatedState(onStartDrag)
-    val currentOnDragDelta by rememberUpdatedState(onDragDelta)
-    val currentOnEndDrag by rememberUpdatedState(onEndDrag)
-    val currentOnCancelDrag by rememberUpdatedState(onCancelDrag)
-
-    Surface(
-        modifier = modifier
-            .height(64.dp)
-            .alpha(tileAlpha)
-            .onGloballyPositioned { coords ->
-                tileOrigin = coords.positionInRoot()
-            }
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(enabled = canQuickAdd, onClick = onQuickAdd)
-            .pointerInput(item) {
-                detectDragGesturesAfterLongPress(
-                    onDragStart = { startOffset ->
-                        currentOnStartDrag(tileOrigin + startOffset)
-                    },
-                    onDrag = { change, dragAmount ->
-                        change.consume()
-                        currentOnDragDelta(dragAmount)
-                    },
-                    onDragEnd = { currentOnEndDrag() },
-                    onDragCancel = { currentOnCancelDrag() },
-                )
-            },
-        shape = RoundedCornerShape(16.dp),
-        color = colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, colorScheme.outlineVariant.copy(alpha = 0.35f)),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Icon(
-                imageVector = chromeItemIcon(item),
-                contentDescription = null,
-                tint = colorScheme.onSurface,
-                modifier = Modifier.size(20.dp),
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = chromeItemLabel(item),
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                color = colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
 }

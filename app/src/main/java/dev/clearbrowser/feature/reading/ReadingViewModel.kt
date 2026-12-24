@@ -286,6 +286,7 @@ class ReadingViewModel(
         host = null
         if (finishing) {
             strip.clear()
+            restoredCommittedUrls.clear()
             pendingUrl = null
             pendingUrlTabId = null
             backdropBlurFlow.value = null
@@ -297,6 +298,7 @@ class ReadingViewModel(
                 incognito = false,
                 windowIncognito = false,
                 tabs = emptyList(),
+                activeTabId = null,
                 lastTabId = null,
                 favicons = emptyMap(),
                 jsDialog = null,
@@ -604,9 +606,9 @@ class ReadingViewModel(
         engineAttached = true
 
         if (firstAttach) {
-            restoreTabs()
             val requested = pendingStartUrl
             pendingStartUrl = null
+            restoreTabs(skipInitialLoad = requested != null)
             if (requested != null) openRequested(requested)
         } else {
             // A new container means the old one is gone with the old Activity.
@@ -624,7 +626,7 @@ class ReadingViewModel(
      * Build the starting set of tabs, in order of preference: the Bundle the
      * system kept, then the durable file, then a single blank tab.
      */
-    private fun restoreTabs() {
+    private fun restoreTabs(skipInitialLoad: Boolean = false) {
         val bundle = savedSessionBundle
         savedSessionBundle = null
         val restored = bundle?.let { SessionStore.readBundle(it) }
@@ -641,22 +643,24 @@ class ReadingViewModel(
                     }
                 }
             }
-            ensureActiveEngine()
-            pushActiveTab()
+            if (!skipInitialLoad) {
+                ensureActiveEngine()
+                pushActiveTab()
+            }
             return
         }
         if (restored != null) {
             strip.clear()
-            adopt(restored.tabs, restored.activeIndex, restored.engineStates)
+            adopt(restored.tabs, restored.activeIndex, restored.engineStates, skipInitialLoad)
             return
         }
         val session = sessionStore.load()
-        adopt(session.tabs, session.activeIndex, emptyList())
+        adopt(session.tabs, session.activeIndex, emptyList(), skipInitialLoad)
     }
 
-    private fun adopt(tabs: List<SavedTab>, activeIndex: Int, states: List<Bundle?>) {
+    private fun adopt(tabs: List<SavedTab>, activeIndex: Int, states: List<Bundle?>, skipInitialLoad: Boolean = false) {
         if (tabs.isEmpty()) {
-            newTab()
+            newTab(isPrivate = engineProfile.isIncognito)
             return
         }
         var activeId: Long? = null
@@ -678,27 +682,25 @@ class ReadingViewModel(
                 isPrivate = saved.isPrivate,
             )
             strip.add(tab)
+            if (!isStartPageUrl(tab.url)) {
+                restoredCommittedUrls[tab.id] = tab.url
+            }
             states.getOrNull(index)?.let { restoredStates[tab.id] = it }
             if (index == activeIndex) activeId = tab.id
         }
         activeId?.let { strip.select(it) }
-        ensureActiveEngine()
-        pushActiveTab()
+        if (!skipInitialLoad) {
+            ensureActiveEngine()
+            pushActiveTab()
+        }
     }
 
-    /**
-     * Open the URL an intent asked for.
-     *
-     * In place when the session is a single blank tab, which is every cold start,
-     * and in a new tab otherwise: a link tapped in another app is an addition to
-     * what the user has open, not a replacement for it.
-     */
     private fun openRequested(url: String) {
-        val onlyBlank = strip.tabs.size == 1 && isStartPageUrl(strip.tabs.first().url)
-        if (onlyBlank) {
+        val active = strip.active
+        if (active != null && isStartPageUrl(active.url) && !active.isPrivate && !engineProfile.isIncognito) {
             ensureActiveEngine()?.loadUrl(url)
         } else {
-            newTab(url)
+            newTab(url, isPrivate = engineProfile.isIncognito)
         }
     }
 
@@ -733,14 +735,15 @@ class ReadingViewModel(
         pendingScroll.remove(id)
         lastHeight.remove(id)
         restoredStates.remove(id)
+        restoredCommittedUrls.remove(id)
 
         strip.close(id)
-        if (closingTab?.isPrivate == true && !engineProfile.isIncognito && strip.tabs.none { it.isPrivate }) {
+        if (closingTab?.isPrivate == true || engineProfile.isIncognito) {
             closingEngine?.let { runCatching { it.clearProfileData() } }
         }
         closingEngine?.let { runCatching { it.destroy() } }
         if (strip.tabs.isEmpty()) {
-            newTab()
+            newTab(isPrivate = engineProfile.isIncognito)
             return
         }
         if (wasActive) {
@@ -751,12 +754,16 @@ class ReadingViewModel(
         }
     }
 
+    private var hostResumed = true
+
     fun onHostResumed() {
-        engineForActive()?.setHostResumed(true)
+        hostResumed = true
+        engines.values.forEach { it.setHostResumed(true) }
     }
 
     fun onHostPaused() {
-        engineForActive()?.setHostResumed(false)
+        hostResumed = false
+        engines.values.forEach { it.setHostResumed(false) }
     }
 
     fun openTabs() {
@@ -801,6 +808,7 @@ class ReadingViewModel(
         if (previous != null && previous != id) {
             saveScroll(previous)
             engines[previous]?.let { engine ->
+                engine.clearFindInPage()
                 engine.setActive(false)
                 engine.detach()
             }
@@ -826,6 +834,7 @@ class ReadingViewModel(
     private fun ensureActiveEngine(): Engine? {
         val tab = strip.active ?: return null
         engines[tab.id]?.let { existing ->
+            existing.setHostResumed(hostResumed)
             container?.let { existing.attach(it) }
             existing.setActive(true)
             return existing
@@ -839,16 +848,19 @@ class ReadingViewModel(
         } else {
             BrowserProfile.DEFAULT
         }
+        val initialCommitted = restoredCommittedUrls.remove(tab.id).orEmpty()
         val engine = GeckoViewEngine(
             context = activity,
-            listener = TabListener(tab.id, tabProfile.isIncognito),
+            listener = TabListener(tab.id, tabProfile.isIncognito, initialCommitted),
             host = browserHost,
             profile = tabProfile,
             settingsStore = settingsStore,
             sitePermissionStore = sitePermissionStore
                 ?: dev.clearbrowser.core.data.SitePermissionStore.forContext(activity),
+            initialUrl = tab.url.takeIf { !isStartPageUrl(it) },
         )
         engines[tab.id] = engine
+        engine.setHostResumed(hostResumed)
         engine.desktopUserAgentEnabled = desktopSiteEnabled
         engine.setPageBackgroundColor(neutralFallback())
         engine.attach(parent)
@@ -918,13 +930,20 @@ class ReadingViewModel(
         )
 
         val leavingIncognito = target == BrowserProfile.DEFAULT
-        if (leavingIncognito) engines.values.forEach { runCatching { it.clearProfileData() } }
+        if (leavingIncognito) {
+            engines.values.forEach { runCatching { it.clearProfileData() } }
+        } else {
+            strip.tabs.filter { it.isPrivate }.forEach { t ->
+                engines[t.id]?.let { runCatching { it.clearProfileData() } }
+            }
+        }
         val carriedUrl = strip.active?.url
         destroyAllEngines()
         strip.clear()
+        restoredCommittedUrls.clear()
 
         val reopen = if (leavingIncognito) null else carriedUrl
-        newTab(if (isStartPageUrl(reopen)) "" else reopen.orEmpty())
+        newTab(if (isStartPageUrl(reopen)) "" else reopen.orEmpty(), isPrivate = target.isIncognito)
     }
 
     // ------------------------------------------------------------- persistence
@@ -1041,11 +1060,15 @@ class ReadingViewModel(
 
     fun openExternalUrl(url: String) {
         if (!dev.clearbrowser.core.data.isExternalIntentUrlAllowed(url)) return
+        if (!engineAttached) {
+            setStartUrl(url)
+            return
+        }
         val active = strip.active
         if (active != null && isStartPageUrl(active.url) && !active.isPrivate && !engineProfile.isIncognito) {
             navigate(url)
         } else {
-            newTab(url, isPrivate = false)
+            newTab(url, isPrivate = engineProfile.isIncognito)
         }
     }
 
@@ -1225,7 +1248,7 @@ class ReadingViewModel(
     fun updateSuggestionsBounds(bounds: android.graphics.RectF?) {
         if (bounds == null) {
             suggestionsBackdropFlow.value = null
-            engineForActive()?.sampleSuggestionsBackdrop(null)
+            engines.values.forEach { runCatching { it.sampleSuggestionsBackdrop(null) } }
             return
         }
         if (_state.value.settings.chromeTheme == dev.clearbrowser.core.data.ChromeTheme.MATERIAL) return
@@ -1402,19 +1425,22 @@ class ReadingViewModel(
      * claimed both were up.
      */
     fun toggleMenuPopup() {
-        val current = _state.value.menuPopupVisible
-        _state.value = _state.value.copy(
-            menuPopupVisible = !current,
-            settingsVisible = false,
-            chromeCustomizerVisible = false,
-            extensionsVisible = false,
-            reloadPopupVisible = false,
-        )
+        if (_state.value.menuPopupVisible) {
+            closeMenuPopup()
+        } else {
+            openMenuPopup()
+        }
     }
 
     fun openMenuPopup() {
+        suggestionsJob?.cancel()
         _state.value = _state.value.copy(
             menuPopupVisible = true,
+            chromeMode = ChromeMode.SUMMONED,
+            temporaryHandle = false,
+            searchSuggestions = emptyList(),
+            tabsVisible = false,
+            libraryTab = null,
             settingsVisible = false,
             chromeCustomizerVisible = false,
             extensionsVisible = false,
@@ -1617,6 +1643,8 @@ class ReadingViewModel(
      * active one. The ones that touch the tab list are not filtered -- a
      * background tab's title still belongs in the switcher.
      */
+    private val restoredCommittedUrls = mutableMapOf<Long, String>()
+
     private inner class TabListener(
         private val tabId: Long,
         /**
@@ -1630,6 +1658,7 @@ class ReadingViewModel(
          * the private tab's event is still in flight.
          */
         private val incognito: Boolean,
+        private var lastCommittedUrl: String = "",
     ) : EngineListener {
 
         private val isActive: Boolean get() = strip.activeId == tabId
@@ -1648,8 +1677,6 @@ class ReadingViewModel(
         private var visitToken: Long = 0L
         /** True once the load for [visitedUrl] finished, title or not. */
         private var visitCompleted = false
-        /** Last URL successfully loaded or committed in this tab. */
-        private var lastCommittedUrl: String = ""
 
         /**
          * Start recording a visit to [url].
@@ -1740,9 +1767,6 @@ class ReadingViewModel(
                 return
             }
             val page = if (url == ABOUT_BLANK) ABOUT_NEWTAB else url
-            if (lastCommittedUrl.isBlank() && existingUrl.isNotBlank() && existingUrl != page) {
-                lastCommittedUrl = existingUrl
-            }
             strip.update(tabId) { it.copy(url = page) }
             publishTabs()
             // A new URL means the previous page is finished, so flush it before
@@ -1824,11 +1848,14 @@ class ReadingViewModel(
                 strip.update(tabId) { it.copy(url = previousUrl) }
                 publishTabs()
                 if (isActive) {
-                    reportUrl(previousUrl)
+                    pendingUrl = null
+                    pendingUrlTabId = null
                     _state.value = _state.value.copy(
                         url = previousUrl,
+                        secure = isStartPageUrl(previousUrl) || previousUrl.startsWith("https://", ignoreCase = true),
                         loadState = LoadState.COMPLETE,
                     )
+                    refreshBookmarked()
                 }
             } else {
                 // This tab was newly opened purely to trigger this download (e.g. window.open / target=_blank).
@@ -1839,7 +1866,8 @@ class ReadingViewModel(
                     strip.update(tabId) { it.copy(url = ABOUT_NEWTAB, title = "") }
                     publishTabs()
                     if (isActive) {
-                        reportUrl(ABOUT_NEWTAB)
+                        pendingUrl = null
+                        pendingUrlTabId = null
                         _state.value = _state.value.copy(
                             url = ABOUT_NEWTAB,
                             title = "",
@@ -2373,7 +2401,7 @@ class ReadingViewModel(
     /** Open a saved page in a new tab and close the sheet. */
     fun openLibraryEntry(url: String) {
         closeLibrary()
-        newTab(url)
+        newTab(url, isPrivate = _state.value.incognito)
     }
 
     fun removeBookmark(url: String) {

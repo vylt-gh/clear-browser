@@ -33,6 +33,7 @@ class GeckoViewEngine(
     private val runtime: GeckoRuntime = ClearGeckoRuntime.get(context),
     private val settingsStore: dev.clearbrowser.core.data.SettingsStore = dev.clearbrowser.core.data.SettingsStore(context),
     private val sitePermissionStore: dev.clearbrowser.core.data.SitePermissionStore = dev.clearbrowser.core.data.SitePermissionStore.forContext(context),
+    initialUrl: String? = null,
 ) : Engine, ClearGeckoRuntime.ExtensionPopupHost {
 
     private var findGeneration: Long = 0L
@@ -94,6 +95,25 @@ class GeckoViewEngine(
         } else {
             android.view.View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         }
+        addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: android.view.View) {
+                if (destroyed) return
+                syncLiveSamplingLoop()
+                sampleBackdrop(force = true)
+            }
+
+            override fun onViewDetachedFromWindow(v: android.view.View) {
+                liveLoopActive = false
+                choreographer.removeFrameCallback(liveFrameCallback)
+            }
+        })
+        addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            if (destroyed || right <= left || bottom <= top) return@addOnLayoutChangeListener
+            if (!liveLoopActive && shouldRunLiveSampling()) {
+                syncLiveSamplingLoop()
+                sampleBackdrop(force = true)
+            }
+        }
     }
     private val session: GeckoSession
 
@@ -104,7 +124,7 @@ class GeckoViewEngine(
     private var currentCanGoBack = false
     private var currentCanGoForward = false
     private var navigationDepth = 0
-    private var currentUrlString: String? = null
+    private var currentUrlString: String? = initialUrl?.takeIf { it.isNotBlank() && it != ABOUT_BLANK }
     private var currentTitleString: String? = null
     private var currentScrollYPos = 0
     private var lastSessionState: GeckoSession.SessionState? = null
@@ -125,6 +145,7 @@ class GeckoViewEngine(
     }
     private var activeSuggestionsBounds: RectF? = null
     private var activeChromeBounds: RectF? = null
+    private var activeChromeBarBounds: RectF? = null
 
     private val contextId: String? = if (profile.isIncognito) {
         "private_${java.util.UUID.randomUUID()}"
@@ -160,7 +181,8 @@ class GeckoViewEngine(
         installExtensionActionDelegates()
     }
 
-    private val extensionActions = mutableMapOf<String, WebExtension.Action>()
+    private val browserExtensionActions = mutableMapOf<String, WebExtension.Action>()
+    private val pageExtensionActions = mutableMapOf<String, WebExtension.Action>()
 
     private fun createActionDelegate(ext: WebExtension): WebExtension.ActionDelegate {
         return object : WebExtension.ActionDelegate {
@@ -169,8 +191,9 @@ class GeckoViewEngine(
                 session: GeckoSession?,
                 action: WebExtension.Action,
             ) {
+                if (destroyed || !this@GeckoViewEngine.session.isOpen) return
                 android.util.Log.i("ClearBrowser", "onBrowserAction: ext=${extension.id}, action=$action")
-                extensionActions[extension.id] = action
+                browserExtensionActions[extension.id] = action
             }
 
             override fun onPageAction(
@@ -178,14 +201,16 @@ class GeckoViewEngine(
                 session: GeckoSession?,
                 action: WebExtension.Action,
             ) {
+                if (destroyed || !this@GeckoViewEngine.session.isOpen) return
                 android.util.Log.i("ClearBrowser", "onPageAction: ext=${extension.id}, action=$action")
-                extensionActions[extension.id] = action
+                pageExtensionActions[extension.id] = action
             }
 
             override fun onOpenPopup(
                 extension: WebExtension,
                 action: WebExtension.Action,
             ): GeckoResult<GeckoSession>? {
+                if (destroyed || !active || container == null || !this@GeckoViewEngine.session.isOpen) return null
                 android.util.Log.i("ClearBrowser", "onOpenPopup: ext=${extension.id}")
                 return createAndNotifyPopupSession(extension)
             }
@@ -213,6 +238,10 @@ class GeckoViewEngine(
         val popupSession = GeckoSession(popupSettings)
         popupSession.open(runtime)
         mainHandler.post {
+            if (destroyed || !session.isOpen) {
+                runCatching { popupSession.close() }
+                return@post
+            }
             listener.onExtensionPopupRequested(
                 extension.id,
                 extension.metaData.name.orEmpty().ifBlank { "Extension" },
@@ -249,9 +278,13 @@ class GeckoViewEngine(
                 perms: List<GeckoSession.PermissionDelegate.ContentPermission>,
                 hasUserGesture: Boolean,
             ) {
+                val loc = url.orEmpty()
                 currentUrlString = url
                 syncLiveSamplingLoop()
-                listener.onUrlChanged(url.orEmpty())
+                listener.onUrlChanged(loc)
+                if (loc.isNotBlank()) {
+                    listener.onPageCommitted(loc)
+                }
             }
 
             override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
@@ -361,6 +394,13 @@ class GeckoViewEngine(
             override fun onFirstComposite(session: GeckoSession) {
                 listener.onLoadStateChanged(LoadState.COMMITTED)
                 listener.onPageCommitted(currentUrlString.orEmpty())
+                syncLiveSamplingLoop()
+                sampleBackdrop(force = true)
+                samplerHandler.postDelayed({
+                    if (destroyed) return@postDelayed
+                    sampleBackdrop(force = true)
+                    syncLiveSamplingLoop()
+                }, 100)
             }
 
             override fun onFirstContentfulPaint(session: GeckoSession) {
@@ -545,6 +585,12 @@ class GeckoViewEngine(
                 val result = GeckoResult<Int>()
                 val settled = java.util.concurrent.atomic.AtomicBoolean(false)
                 mainHandler.post {
+                    if (destroyed || !session.isOpen) {
+                        if (settled.compareAndSet(false, true)) {
+                            result.complete(GeckoSession.PermissionDelegate.ContentPermission.VALUE_DENY)
+                        }
+                        return@post
+                    }
                     listener.onJsDialog(
                         JsDialog(
                             title = context.getString(R.string.permission_request_title),
@@ -609,6 +655,10 @@ class GeckoViewEngine(
                         sitePermissionStore.recordPermission(uri, deviceKey)
                     }
                     mainHandler.post {
+                        if (destroyed || !session.isOpen) {
+                            callback.reject()
+                            return@post
+                        }
                         callback.grant(video?.firstOrNull(), audio?.firstOrNull())
                     }
                     return
@@ -616,6 +666,10 @@ class GeckoViewEngine(
 
                 val settled = java.util.concurrent.atomic.AtomicBoolean(false)
                 mainHandler.post {
+                    if (destroyed || !session.isOpen) {
+                        if (settled.compareAndSet(false, true)) callback.reject()
+                        return@post
+                    }
                     listener.onJsDialog(
                         JsDialog(
                             title = context.getString(R.string.permission_request_title),
@@ -767,15 +821,33 @@ class GeckoViewEngine(
         val prev = activeChromeBounds
         if (bounds == null) {
             activeChromeBounds = null
-        } else if (prev != null) {
-            prev.set(bounds)
+            activeChromeBarBounds = null
         } else {
-            activeChromeBounds = RectF(bounds)
+            if (prev != null) {
+                prev.set(bounds)
+            } else {
+                activeChromeBounds = RectF(bounds)
+            }
+            // Keep the bar backdrop sampler strictly anchored to the bottom bar strip (<= 56dp)
+            // so opening/closing tall overlay menus never squash 200-520dp into the 48px bar bitmap.
+            val maxBarH = 56f * geckoView.resources.displayMetrics.density
+            val barTop = if (bounds.height() > maxBarH * 1.1f) {
+                (bounds.bottom - maxBarH).coerceAtLeast(bounds.top)
+            } else {
+                bounds.top
+            }
+            val prevBar = activeChromeBarBounds
+            if (prevBar != null) {
+                prevBar.set(bounds.left, barTop, bounds.right, bounds.bottom)
+            } else {
+                activeChromeBarBounds = RectF(bounds.left, barTop, bounds.right, bounds.bottom)
+            }
         }
         syncLiveSamplingLoop()
         if (isMaterialChrome()) return
-        if (bounds != null && active && !isOnBlankDocument() && !liveLoopActive && activeSuggestionsBounds == null) {
-            chromeBackdropSampler.sample(geckoView, force = false, barBoundsInWindow = bounds)
+        val barBounds = activeChromeBarBounds
+        if (barBounds != null && !destroyed && active && hostResumed && container != null && !isFullScreen && !isOnBlankDocument() && !liveLoopActive && activeSuggestionsBounds == null) {
+            chromeBackdropSampler.sample(geckoView, force = false, barBoundsInWindow = barBounds)
         }
     }
 
@@ -788,6 +860,7 @@ class GeckoViewEngine(
         }
         if (geckoView.parent === parent) {
             syncLiveSamplingLoop()
+            if (!liveLoopActive) sampleBackdrop(force = true)
             return
         }
         (geckoView.parent as? ViewGroup)?.removeView(geckoView)
@@ -813,10 +886,15 @@ class GeckoViewEngine(
             }
         }
         syncLiveSamplingLoop()
+        geckoView.post {
+            if (destroyed) return@post
+            syncLiveSamplingLoop()
+            sampleBackdrop(force = true)
+        }
         samplerHandler.postDelayed({
             if (destroyed) return@postDelayed
             topBarSampler.sample(geckoView, currentUrlString)
-            sampleBackdrop()
+            sampleBackdrop(force = true)
             syncLiveSamplingLoop()
         }, 200)
     }
@@ -826,6 +904,7 @@ class GeckoViewEngine(
         samplerHandler.removeCallbacksAndMessages(null)
         liveLoopActive = false
         choreographer.removeFrameCallback(liveFrameCallback)
+        activeSuggestionsBounds = null
         chromeBackdropSampler.reset()
         suggestionsBackdropSampler.reset()
         ClearGeckoRuntime.clearActivePopupHost(this)
@@ -943,7 +1022,6 @@ class GeckoViewEngine(
             )
         }.getOrNull() ?: return false
         navigationDepth = 0
-        currentUrlString = null
         currentTitleString = null
         currentScrollYPos = 0
         topBarSampler.reset()
@@ -987,22 +1065,26 @@ class GeckoViewEngine(
     }
 
     override fun setActive(active: Boolean) {
+        if (destroyed) return
         if (this.active == active) return
         this.active = active
         if (active) {
-            ClearGeckoRuntime.setActivePopupHost(this)
+            if (container != null) {
+                ClearGeckoRuntime.setActivePopupHost(this)
+            }
         } else {
             ClearGeckoRuntime.clearActivePopupHost(this)
         }
         if (session.isOpen) {
             session.setActive(active)
-            runtime.webExtensionController.setTabActive(session, active)
+            runtime.webExtensionController.setTabActive(session, active && container != null)
         }
         syncLiveSamplingLoop()
     }
 
     override fun destroy() {
         destroyed = true
+        findGeneration++
         active = false
         ClearGeckoRuntime.clearActivePopupHost(this)
         liveLoopActive = false
@@ -1011,7 +1093,8 @@ class GeckoViewEngine(
         topBarSampler.reset()
         chromeBackdropSampler.destroy()
         suggestionsBackdropSampler.destroy()
-        extensionActions.clear()
+        browserExtensionActions.clear()
+        pageExtensionActions.clear()
         container?.onUserTouchChanged = null
         container = null
         (geckoView.parent as? ViewGroup)?.removeView(geckoView)
@@ -1041,9 +1124,9 @@ class GeckoViewEngine(
         val flags = if (forward) GeckoSession.FINDER_FIND_FORWARD else GeckoSession.FINDER_FIND_BACKWARDS
         session.finder.find(query, flags).then(
             { result ->
-                if (reqGen == findGeneration && result != null) {
+                if (!destroyed && reqGen == findGeneration && result != null) {
                     mainHandler.post {
-                        if (reqGen == findGeneration) {
+                        if (!destroyed && reqGen == findGeneration) {
                             listener.onFindResult(
                                 activeMatch = if (result.found) result.current else 0,
                                 totalMatches = if (result.found) result.total else 0,
@@ -1054,9 +1137,9 @@ class GeckoViewEngine(
                 GeckoResult.fromValue(null)
             },
             { _ ->
-                if (reqGen == findGeneration) {
+                if (!destroyed && reqGen == findGeneration) {
                     mainHandler.post {
-                        if (reqGen == findGeneration) {
+                        if (!destroyed && reqGen == findGeneration) {
                             listener.onFindResult(activeMatch = 0, totalMatches = 0)
                         }
                     }
@@ -1067,20 +1150,22 @@ class GeckoViewEngine(
     }
 
     override fun clearFindInPage() {
-        findGeneration++
+        val reqGen = ++findGeneration
         if (session.isOpen) session.finder.clear()
         mainHandler.post {
-            listener.onFindResult(activeMatch = 0, totalMatches = 0)
+            if (!destroyed && reqGen == findGeneration) {
+                listener.onFindResult(activeMatch = 0, totalMatches = 0)
+            }
         }
     }
 
     override fun triggerExtensionAction(extensionId: String) {
-        if (!session.isOpen) return
+        if (destroyed || !active || container == null || !session.isOpen) return
         ClearGeckoRuntime.setActivePopupHost(this)
-        if (active) {
-            runtime.webExtensionController.setTabActive(session, true)
-        }
-        val action = extensionActions[extensionId] ?: ClearGeckoRuntime.getGlobalAction(extensionId)
+        runtime.webExtensionController.setTabActive(session, true)
+        val action = browserExtensionActions[extensionId]
+            ?: pageExtensionActions[extensionId]
+            ?: ClearGeckoRuntime.getGlobalAction(extensionId)
         if (action != null) {
             action.click()
         } else {
@@ -1102,6 +1187,10 @@ class GeckoViewEngine(
             popupSession.open(runtime)
             popupSession.loadUri(popupUrl)
             mainHandler.post {
+                if (destroyed || !session.isOpen) {
+                    runCatching { popupSession.close() }
+                    return@post
+                }
                 listener.onExtensionPopupRequested(
                     extensionId,
                     ext.metaData.name.orEmpty().ifBlank { "Extension" },
@@ -1140,7 +1229,7 @@ class GeckoViewEngine(
             activeSuggestionsBounds = RectF(boundsInWindow)
         }
         syncLiveSamplingLoop()
-        if (isMaterialChrome() || isOnBlankDocument()) return
+        if (destroyed || !active || !hostResumed || container == null || isFullScreen || isMaterialChrome() || isOnBlankDocument()) return
         suggestionsBackdropSampler.sample(geckoView, boundsInWindow, force = false)
     }
 
@@ -1161,7 +1250,7 @@ class GeckoViewEngine(
             // Skip redundant bar PixelCopy while a region overlay covers the bar.
             suggestionsBackdropSampler.sample(geckoView, regionBounds, force)
         } else {
-            chromeBackdropSampler.sample(geckoView, force, barBoundsInWindow = activeChromeBounds)
+            chromeBackdropSampler.sample(geckoView, force, barBoundsInWindow = activeChromeBarBounds ?: activeChromeBounds)
         }
     }
 

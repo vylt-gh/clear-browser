@@ -92,8 +92,14 @@ data class BrowserSettings(
     /** Optical blur strength percentage (0..100) for the Liquid Glass theme. */
     val liquidGlassBlur: Int = SettingsStore.DEFAULT_LIQUID_GLASS_BLUR,
 
-    /** Ordered items displayed in the bottom chrome bar; omitted actions live in the three-dots menu. */
+    /** Ordered items displayed in the bottom chrome bar; omitted actions live in the Quick menu. */
     val chromeLayout: List<ChromeItem> = ChromeItem.DEFAULT_LAYOUT,
+
+    /** Preferred ordered items for the Quick menu circular pill grid. */
+    val quickMenuGridLayout: List<ChromeItem> = ChromeItem.DEFAULT_QUICK_MENU_GRID,
+
+    /** Preferred ordered items for the Quick menu single-line row list. */
+    val quickMenuListLayout: List<ChromeItem> = ChromeItem.DEFAULT_QUICK_MENU_LIST,
 
     /** Shrink the navigation bar to the minimum width needed for its buttons and domain. */
     val compactChromeWidth: Boolean = false,
@@ -180,8 +186,20 @@ class SettingsStore(context: Context) {
         it.copy(chromeLayout = ChromeItem.sanitizeLayout(items))
     }
 
+    fun setQuickMenuLayouts(grid: List<ChromeItem>, list: List<ChromeItem>) = update {
+        val (cleanGrid, cleanList) = ChromeItem.sanitizeQuickMenuLayouts(grid, list)
+        it.copy(
+            quickMenuGridLayout = cleanGrid,
+            quickMenuListLayout = cleanList,
+        )
+    }
+
     fun resetChromeLayout() = update {
-        it.copy(chromeLayout = ChromeItem.DEFAULT_LAYOUT)
+        it.copy(
+            chromeLayout = ChromeItem.DEFAULT_LAYOUT,
+            quickMenuGridLayout = ChromeItem.DEFAULT_QUICK_MENU_GRID,
+            quickMenuListLayout = ChromeItem.DEFAULT_QUICK_MENU_LIST,
+        )
     }
 
     fun setCompactChromeWidth(enabled: Boolean) = update {
@@ -237,6 +255,12 @@ class SettingsStore(context: Context) {
             if (next.chromeLayout != prev.chromeLayout) {
                 editor.putString(KEY_CHROME_LAYOUT, ChromeItem.encodeLayout(next.chromeLayout))
             }
+            if (next.quickMenuGridLayout != prev.quickMenuGridLayout) {
+                editor.putString(KEY_QUICK_MENU_GRID, ChromeItem.encodeItemList(next.quickMenuGridLayout))
+            }
+            if (next.quickMenuListLayout != prev.quickMenuListLayout) {
+                editor.putString(KEY_QUICK_MENU_LIST, ChromeItem.encodeItemList(next.quickMenuListLayout))
+            }
             if (next.compactChromeWidth != prev.compactChromeWidth) {
                 editor.putBoolean(KEY_COMPACT_CHROME_WIDTH, next.compactChromeWidth)
             }
@@ -265,6 +289,10 @@ class SettingsStore(context: Context) {
     private fun read(): BrowserSettings {
         val rawRatio = prefs.getFloat(KEY_HANDLE_POSITION_RATIO, 0.5f)
         val safeRatio = if (rawRatio.isFinite()) rawRatio.coerceIn(0f, 1f) else 0.5f
+        val (quickMenuGrid, quickMenuList) = ChromeItem.sanitizeQuickMenuLayouts(
+            grid = ChromeItem.decodeItemList(prefs.getString(KEY_QUICK_MENU_GRID, null), ChromeItem.DEFAULT_QUICK_MENU_GRID),
+            list = ChromeItem.decodeItemList(prefs.getString(KEY_QUICK_MENU_LIST, null), ChromeItem.DEFAULT_QUICK_MENU_LIST),
+        )
         return BrowserSettings(
             autoHideChrome = prefs.getBoolean(KEY_AUTO_HIDE, true),
             immersiveMode = prefs.getBoolean(KEY_IMMERSIVE, false),
@@ -289,6 +317,8 @@ class SettingsStore(context: Context) {
             liquidGlassBlur = prefs.getInt(KEY_LIQUID_GLASS_BLUR, DEFAULT_LIQUID_GLASS_BLUR)
                 .coerceIn(MIN_LIQUID_GLASS_BLUR, MAX_LIQUID_GLASS_BLUR),
             chromeLayout = ChromeItem.decodeLayout(prefs.getString(KEY_CHROME_LAYOUT, null)),
+            quickMenuGridLayout = quickMenuGrid,
+            quickMenuListLayout = quickMenuList,
             compactChromeWidth = prefs.getBoolean(KEY_COMPACT_CHROME_WIDTH, false),
             minimizedChromeStyle = prefs.getString(KEY_MINIMIZED_CHROME_STYLE, null)
                 ?.let { runCatching { MinimizedChromeStyle.valueOf(it) }.getOrNull() }
@@ -321,6 +351,8 @@ class SettingsStore(context: Context) {
         private const val KEY_CHROME_THEME = "chrome_theme"
         private const val KEY_LIQUID_GLASS_BLUR = "liquid_glass_blur"
         private const val KEY_CHROME_LAYOUT = "chrome_layout"
+        private const val KEY_QUICK_MENU_GRID = "quick_menu_grid_layout"
+        private const val KEY_QUICK_MENU_LIST = "quick_menu_list_layout"
         private const val KEY_COMPACT_CHROME_WIDTH = "compact_chrome_width"
         private const val KEY_MINIMIZED_CHROME_STYLE = "minimized_chrome_style"
         private const val KEY_SWIPE_UP_FOR_MENU = "swipe_up_for_menu"

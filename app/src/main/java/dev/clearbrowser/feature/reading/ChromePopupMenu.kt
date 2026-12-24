@@ -17,7 +17,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.AddToHomeScreen
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
@@ -35,6 +34,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Tab
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.remember
@@ -207,8 +207,8 @@ fun ChromePopupMenu(
     onFindInPage: () -> Unit,
     onShare: () -> Unit = {},
     onCopyLink: () -> Unit = {},
-    onAddToHomeScreen: () -> Unit = {},
     onHideChrome: () -> Unit = {},
+    onOpenCustomizer: () -> Unit = {},
     onSettings: () -> Unit,
     chromeTheme: ChromeTheme = ChromeTheme.CLEAR,
     modifier: Modifier = Modifier,
@@ -306,11 +306,13 @@ fun ChromePopupMenu(
                             {
                                 IconButton(
                                     onClick = onToggleBookmark,
-                                    modifier = Modifier.size(32.dp),
+                                    modifier = Modifier.size(48.dp),
                                 ) {
                                     Icon(
                                         imageVector = if (isBookmarked) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                                        contentDescription = null,
+                                        contentDescription = stringResource(
+                                            if (isBookmarked) R.string.chrome_item_remove_bookmark else R.string.chrome_item_bookmark_page,
+                                        ),
                                         modifier = Modifier.size(18.dp),
                                         tint = if (isBookmarked) {
                                             MaterialTheme.colorScheme.primary
@@ -378,18 +380,6 @@ fun ChromePopupMenu(
                         },
                     )
                 }
-                ChromeItem.ADD_TO_HOMESCREEN -> {
-                    if (canShare) {
-                        PopupMenuItem(
-                            icon = Icons.AutoMirrored.Rounded.AddToHomeScreen,
-                            label = stringResource(R.string.menu_add_to_homescreen),
-                            onClick = {
-                                onDismiss()
-                                onAddToHomeScreen()
-                            },
-                        )
-                    }
-                }
                 ChromeItem.SHARE -> {
                     if (canShare) {
                         PopupMenuItem(
@@ -421,6 +411,16 @@ fun ChromePopupMenu(
                         onClick = {
                             onDismiss()
                             onHideChrome()
+                        },
+                    )
+                }
+                ChromeItem.CUSTOMIZE -> {
+                    PopupMenuItem(
+                        icon = Icons.Rounded.Tune,
+                        label = stringResource(R.string.menu_customize_chrome),
+                        onClick = {
+                            onDismiss()
+                            onOpenCustomizer()
                         },
                     )
                 }

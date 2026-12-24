@@ -20,14 +20,16 @@ data class ParsedIco(
  */
 object IcoParser {
 
-    fun parse(data: ByteArray): ParsedIco? {
-        if (data.size < 6) return null
+    fun parse(data: ByteArray): ParsedIco? = parseCandidates(data).firstOrNull()
+
+    fun parseCandidates(data: ByteArray): List<ParsedIco> {
+        if (data.size < 6) return emptyList()
         // Header: reserved (0), type (1 = icon), count
         val reserved = readShortLe(data, 0).toInt()
         val type = readShortLe(data, 2).toInt()
         val count = readShortLe(data, 4).toInt() and 0xFFFF
-        if (reserved != 0 || type != 1 || count <= 0) return null
-        if (data.size < 6 + count * 16) return null
+        if (reserved != 0 || type != 1 || count <= 0) return emptyList()
+        if (data.size < 6 + count * 16) return emptyList()
 
         data class IcoEntry(
             val width: Int,
@@ -51,7 +53,7 @@ object IcoParser {
                 entries.add(IcoEntry(w, h, bpp, size, offset))
             }
         }
-        if (entries.isEmpty()) return null
+        if (entries.isEmpty()) return emptyList()
 
         // Pick best entry: prefer 32px, then 48px, then 64px, then 16px, breaking ties by higher bpp.
         fun sizeScore(e: IcoEntry): Int = when (e.width) {
@@ -63,10 +65,9 @@ object IcoParser {
         }
 
         val candidates = entries.sortedWith(compareByDescending<IcoEntry> { sizeScore(it) }.thenByDescending { it.bpp })
-        for (best in candidates) {
-            parseEntry(data, best.width, best.height, best.offset, best.size)?.let { return it }
+        return candidates.mapNotNull { best ->
+            parseEntry(data, best.width, best.height, best.offset, best.size)
         }
-        return null
     }
 
     private fun parseEntry(
@@ -281,16 +282,19 @@ object FaviconDecoder {
             return decodeBounded(data)
         }
 
-        // Try parsing as ICO container
-        val parsed = runCatching { IcoParser.parse(data) }.getOrNull()
-        if (parsed != null) {
-            if (parsed.isPng && parsed.pngBytes != null) {
-                return decodeBounded(parsed.pngBytes)
+        // Try parsing as ICO container, falling back across entries if a PNG candidate is corrupt.
+        val candidates = runCatching { IcoParser.parseCandidates(data) }.getOrDefault(emptyList())
+        for (parsed in candidates) {
+            val decoded = if (parsed.isPng && parsed.pngBytes != null) {
+                decodeBounded(parsed.pngBytes)
             } else if (parsed.dibPixels != null) {
-                return runCatching {
+                runCatching {
                     Bitmap.createBitmap(parsed.dibPixels, parsed.width, parsed.height, Bitmap.Config.ARGB_8888)
                 }.getOrNull()
+            } else {
+                null
             }
+            if (decoded != null) return decoded
         }
 
         // Fallback: let BitmapFactory attempt to decode directly (WEBP/JPEG/GIF/etc.)

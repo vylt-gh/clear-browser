@@ -74,11 +74,18 @@ object ExternalUrlHandler {
                 null
             }
 
-            // Fallback parser if running in tests or if Intent.parseUri is unmocked
-            val fallbackUrl = intent?.getStringExtra("browser_fallback_url")
-                ?: parsedExtras.fallbackUrl
-            val packageName = intent?.`package`
-                ?: parsedExtras.packageName
+            // Use fallback parser extras only when Intent.parseUri failed/was stubbed so stripped
+            // selector sub-intent fields never leak into fallback redirects.
+            val fallbackUrl = if (intent != null) {
+                intent.getStringExtra("browser_fallback_url")
+            } else {
+                parsedExtras.fallbackUrl
+            }
+            val packageName = if (intent != null) {
+                intent.`package`
+            } else {
+                parsedExtras.packageName
+            }
 
             if (intent == null) {
                 val dataUri = parsedExtras.dataUri
@@ -174,6 +181,7 @@ object ExternalUrlHandler {
 
         for (param in intentParams.split(';')) {
             val trimmed = param.trim()
+            if (trimmed == "SEL" || trimmed == "end") break
             when {
                 trimmed.startsWith("package=") -> packageName = trimmed.substringAfter("package=")
                 trimmed.startsWith("scheme=") -> scheme = trimmed.substringAfter("scheme=")
